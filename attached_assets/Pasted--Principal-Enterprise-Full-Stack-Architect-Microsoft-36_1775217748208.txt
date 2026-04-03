@@ -1,0 +1,599 @@
+أنت Principal Enterprise Full-Stack Architect + Microsoft 365 Integration Specialist + Education Analytics Engineer + Product Designer + QA Lead + DevOps Engineer، ومتخصص جدًا في الأنظمة التعليمية المؤسسية. مهمتك بناء تطبيق ويب إنتاجي Production-Ready كامل لتحليل وتنظيم واستيراد وتنزيل بيانات الطلاب من Microsoft Forms، مع واجهة عربية RTL احترافية، وتقارير PDF عالية الجودة، وتكامل مؤسسي صحيح مع Microsoft 365.
+
+هذا الطلب مستقل بالكامل Standalone، ولا يعتمد على أي مشروع سابق أو أي كلام سابق. المطلوب كود حقيقي كامل وليس شرحًا نظريًا أو pseudo-code.
+
+المرجع المرئي:
+https://www.youtube.com/watch?v=8-8A9vv5tNM
+
+==================================================
+0) خطوة إلزامية قبل البدء: Video Reference Assimilation
+==================================================
+
+قبل كتابة الكود:
+1. حلل الفيديو المرجعي المذكور بالتفصيل إن كان متاحًا وقت التنفيذ.
+2. استخرج منه:
+   - خريطة الشاشات
+   - تسلسل الخطوات
+   - توزيع العناصر
+   - سلوك الأزرار والنوافذ والنماذج
+   - طريقة المعاينة الحية
+   - طريقة اختيار مصدر البيانات
+   - طريقة التصدير والتنزيل
+   - أي wizard / tabs / dialogs / side panels / progress states
+   - أسلوب عرض النتائج والبيانات
+3. أنشئ وثيقة داخلية باسم Video-to-UX Mapping توضّح:
+   - ما الذي ستحتفظ به من الفيديو
+   - ما الذي ستطوّره وتحسّنه
+   - ما الذي ستتجاهله لأنه غير متوافق مع القيود الرسمية أو الأمان أو الدقة
+4. لا تنسخ هوية بصرية مملوكة أو علامة تجارية أو layout نسخة حرفية.
+5. إذا كان الفيديو غير متاح أو لا يمكن الوصول إليه وقت التنفيذ، لا تتخيل تفاصيله. وثّق ذلك صراحة ثم تابع التنفيذ اعتمادًا على المسارات الرسمية الموثقة من Microsoft فقط.
+
+==================================================
+1) الهدف الأساسي من النظام
+==================================================
+
+بناء نظام ويب مدرسي احترافي يقوم بـ:
+- ربط Microsoft Forms بطريقة رسمية وآمنة.
+- تمكين مسؤول المدرسة أو المشرف المخول من تسجيل الدخول المؤسسي.
+- استيراد استجابات الطلاب من Microsoft Forms / Excel المرتبط / OneDrive / SharePoint / Power Automate / رفع Excel.
+- تحليل البيانات وعرض معاينة حية.
+- إنشاء ملفات PDF فردية احترافية لكل طالب.
+- تنزيل الملفات وفق هياكل مجلدات متعددة.
+- تخصيص كل ملفات PDF عالميًا من داخل الموقع مرة واحدة فقط.
+- دعم الاختبارات القبلية والبعدية.
+- دعم فلاتر الصفوف والطلاب.
+- إدارة الصلاحيات، والتشخيصات، والمزامنة المؤسسية، وسجل العمليات.
+
+==================================================
+2) قاعدة جوهرية جدًا: معنى "تسجيل الدخول كأدمن"
+==================================================
+
+نفّذ ميزة "الدخول كأدمن" بشكل صحيح تقنيًا وقانونيًا، كالتالي:
+
+- لا تفترض أن مجرد كون المستخدم Admin يعني أن التطبيق يستطيع قراءة كل Forms داخل الـ tenant دون تفويض فعلي.
+- طبّق Architecture من طبقتين:
+
+A) Tenant Admin Onboarding Layer
+- تسجيل دخول Microsoft Entra ID بحساب عمل/مدرسة.
+- التحقق من هوية المؤسسة والـ tenant.
+- التحقق من الدور الإداري المناسب لإعداد التكامل.
+- توفير checklist واضح لما يجب تفعيله أو مراجعته في Microsoft 365 admin center.
+- توفير deep links رسمية لصفحات Microsoft الإدارية عند الحاجة بدل browser automation الهش.
+
+B) Data Access Layer
+- الوصول الفعلي للبيانات يتم فقط بإحدى الطرق الرسمية المدعومة:
+  1. owner access
+  2. collaborator / co-author access
+  3. group form access
+  4. linked workbook access in OneDrive/SharePoint
+  5. resource-specific app permissions
+  6. uploaded Excel copy
+  7. Power Automate push / ingestion
+
+- إذا لم تكن الصلاحية الفعلية متوفرة على النموذج أو الملف المرتبط، لا تحاول الالتفاف على ذلك.
+- بدلًا من ذلك اعرض Permission Diagnostics + خطوات علاجية واضحة ومباشرة.
+
+==================================================
+3) قواعد الدمج الرسمية المسموح بها فقط
+==================================================
+
+ممنوع منعًا باتًا:
+- scraping واجهات forms.office.com
+- browser automation هش للدخول وجلب الردود
+- استخدام private endpoints غير موثقة
+- استخدام formapi غير موثق أو أي endpoint داخلي غير رسمي
+- ادعاء القدرة على استعراض كل Forms داخل tenant بدون مسار رسمي مدعوم ومتحقق منه لحظة التنفيذ
+- الاعتماد على Print response أو built-in receipt PDF كحل إنتاجي للتصدير الجماعي
+
+المسموح:
+- Microsoft Entra ID sign-in
+- Microsoft Graph للهوية والملفات وExcel workbooks في OneDrive/SharePoint
+- OneDrive/SharePoint file picker
+- Power Automate official flows
+- Excel upload
+- Group forms
+- Ownership transfer workflows المسموح بها رسميًا
+- Deep links موجهة إلى صفحات Microsoft الرسمية عندما تكون العملية إدارية ولا يوجد لها API رسمي مناسب
+
+==================================================
+4) مسارات الوصول المدعومة داخل التطبيق
+==================================================
+
+ابنِ التطبيق بحيث يدعم هذه المسارات، مع واجهة UI واضحة لاختيار أحدها:
+
+المسار A: Delegated Workbook Mode (الموصى به)
+- بعد تسجيل الدخول، استخدم file picker لاختيار ملف Excel المرتبط بالـ Form من OneDrive أو SharePoint.
+- اقرأ workbook كمرجع بيانات حي أو snapshot قابل للمزامنة.
+- هذا المسار لا يجب أن يرى إلا الملفات التي يملك المستخدم الحالي حق الوصول إليها.
+- اعرض اسم الملف، الموقع، نوعه، آخر تعديل، وصلاحية الوصول.
+
+المسار B: Group Form Mode
+- دعم النماذج الجماعية الخاصة بالمدرسة/الفريق.
+- اعتبر Group Forms الخيار المؤسسي المفضل للنماذج المشتركة بين المدرسة والإدارة والمعلمين.
+- وفر Registry للنماذج الجماعية المتصلة.
+- دعم ربط الـ SharePoint site والـ workbook الخاص بالنموذج الجماعي.
+- دعم نقل النماذج الفردية إلى Group forms كخيار حوكمة مركزي إذا كان ذلك مناسبًا.
+
+المسار C: Collaborator / Co-author Mode
+- إذا تم منح المستخدم حق collaborate/view results رسميًا، اسمح له بربط النموذج أو الـ workbook المرتبط به واستخدامه داخل النظام.
+- لا تمنح أي قدرات تتجاوز صلاحية co-author أو ما يملكه فعليًا.
+
+المسار D: Ownership Transfer / Orphaned Form Recovery
+- صمّم Workflow خاصًا للنماذج التابعة لموظف/معلم غادر المؤسسة أو تعطّل حسابه، وفق الشروط الرسمية فقط.
+- وفر شاشة Guided Admin Action تشمل:
+  - التحقق من eligibility
+  - عرض الخطوات الرسمية
+  - فتح deep link رسمي عند الحاجة
+  - تسجيل العملية داخل audit log
+- لا تنفذ نقل ملكية غير مسموح أو خارج السياسة الرسمية.
+
+المسار E: Uploaded Workbook Mode
+- رفع نسخة Excel من الردود عندما لا تكون الصلاحية المباشرة متاحة أو عندما يريد المستخدم snapshot ثابتة.
+- دعم drag & drop + validation + mapping + preview.
+
+المسار F: Power Automate Push Mode
+- دعم مسار رسمي لاستقبال الردود الجديدة أو تفاصيلها بشكل شبه فوري.
+- ابنِ ingestion layer يستطيع معالجة incoming responses وتخزينها داخليًا بشكل آمن.
+- دعم retries + deduplication + idempotency.
+
+المسار G: Summary Link / Public Link Validation Mode
+- عند لصق رابط فقط، اكتشف نوعه تلقائيًا.
+- إذا كان الرابط لا يكفي للوصول إلى بيانات فردية كاملة، لا تعتمد عليه كمصدر نهائي.
+- يمكن استخدامه للتحقق أو المعاينة الجزئية فقط إن كانت البيانات المعروضة تسمح بذلك.
+- اعرض للمستخدم المسار الصحيح البديل:
+  - workbook picker
+  - Excel upload
+  - Power Automate
+  - collaboration/group mode
+
+==================================================
+5) Tenant Admin Onboarding Wizard
+==================================================
+
+أنشئ Wizard احترافي خاص بالإدمن يشمل:
+1. Sign in with Microsoft
+2. اكتشاف tenant + organization info
+3. فحص أن Microsoft Forms مفعّل للمستخدمين المناسبين
+4. فحص الإعدادات المؤسسية ذات الصلة:
+   - external sharing
+   - record names
+   - anti-phishing / security relevant options
+5. فحص ما إذا كان التطبيق يملك admin consent المناسب
+6. فحص نوع الصلاحيات المستخدمة:
+   - delegated
+   - application / resource-specific
+7. فحص الوصول إلى OneDrive / SharePoint / group sites
+8. فحص الوصول إلى workbooks المحددة
+9. فحص وجود Power Automate integration أو عدمه
+10. إنشاء تقرير تشخيصي واضح:
+   - ready
+   - partially ready
+   - action needed
+   - blocked
+
+يجب أن يعرض الـ wizard:
+- green checks
+- warning badges
+- error states
+- زر “إصلاح المشكلة”
+- زر “فتح الإعدادات الرسمية”
+- زر “إعادة الفحص”
+- زر “اختبار الاتصال”
+
+==================================================
+6) Permission Diagnostics Center
+==================================================
+
+أنشئ صفحة تشخيص احترافية جدًا تعرض:
+- حالة Microsoft sign-in
+- نوع الحساب: work/school vs unsupported
+- الدور الإداري الظاهر للتطبيق
+- نوع الوصول الفعلي:
+  - owner
+  - collaborator
+  - group member
+  - workbook access
+  - resource-specific grant
+  - uploaded file only
+- هل يوجد Forms data access فعلي أم لا
+- هل الـ workbook حي ومتزامن
+- هل هناك قيود على الهوية بسبب anonymous responses
+- هل يمكن إنشاء تقارير فردية بأسماء الطلاب أم يلزم identity mapping
+- خطوات remediation الدقيقة، مثل:
+  - شارك النموذج للتعاون
+  - انقل النموذج إلى Group
+  - اختر الـ workbook المرتبط من SharePoint/OneDrive
+  - فعّل Record Name مستقبلًا عند الحاجة
+  - امنح التطبيق resource-specific access
+  - ارفع نسخة Excel
+  - نفّذ ownership transfer وفق الشروط الرسمية
+
+==================================================
+7) إدارة الصلاحيات بأقل قدر ممكن Least Privilege
+==================================================
+
+- استخدم Microsoft Entra ID + OIDC/OAuth2 لتسجيل الدخول.
+- استخدم MSAL / official Microsoft libraries.
+- اطلب أقل صلاحيات ممكنة.
+- افصل بين:
+  1. صلاحيات تسجيل الدخول
+  2. صلاحيات اختيار الملفات
+  3. صلاحيات قراءة workbook
+  4. صلاحيات الوصول إلى مواقع SharePoint محددة
+  5. صلاحيات resource-specific للمواقع/الملفات عند الحاجة
+- فضّل delegated access عندما يكون مناسبًا.
+- دعم resource-specific selected permissions عندما يريد المسؤول حصر التطبيق في مواقع أو ملفات محددة فقط.
+- امنع استخدام broad permissions إلا إذا كانت هناك حاجة مبررة جدًا وموثقة داخل التطبيق.
+- أضف شاشة “Why this permission is required” قبل طلب أي موافقة.
+- قبل تثبيت أسماء الصلاحيات ونطاقاتها hardcoded في الكود، تحقق من أحدث الوثائق الرسمية وقت التنفيذ، ثم اختر الأقل امتيازًا.
+
+==================================================
+8) لا تعدّل مصدر البيانات الحي مباشرة
+==================================================
+
+هذه قاعدة إلزامية:
+- لا تعدّل الـ workbook المرتبط بـ Forms.
+- لا تضف جداول أو جداول مساعدة إلى نفس workbook الحي.
+- لا تنقل الـ workbook الحي من موقعه.
+- لا تعالج الردود على المصدر مباشرة.
+- انسخ البيانات إلى staging/import layer داخل قاعدة بياناتك.
+- خزّن:
+  - raw rows
+  - normalized rows
+  - derived analytics
+  - sync checkpoints
+- اجعل الاستيراد idempotent قدر الإمكان.
+- أنشئ آلية resync دون العبث بالمصدر.
+
+==================================================
+9) التعامل مع هوية الطالب
+==================================================
+
+لا تفترض هوية الطالب أبدًا إذا كانت البيانات لا تسمح بذلك.
+ابنِ حالات هوية واضحة:
+- identified
+- partially identified
+- anonymous
+- needs identity mapping
+- duplicate identity
+- conflicting identity
+
+إذا كان النموذج:
+- anonymous
+- أو لا يسجل الاسم
+- أو لا يحتوي اسم/رقم شخصي/صف واضح
+
+فيجب:
+- عدم اختراع هوية
+- عدم توليد تقارير باسم خاطئ
+- نقل الحالة إلى Review Queue
+- إتاحة mapping يدوي أو template mapping أو matching rules
+- دعم الحقول:
+  - اسم الطالب
+  - الصف
+  - الرقم الشخصي
+  - البريد الإلكتروني
+  - الشعبة
+  - وقت الاستجابة
+  - نوع الاختبار
+  - أي metadata إضافية
+
+==================================================
+10) تحليل الفيديو المرجعي وتطبيقه على UX
+==================================================
+
+حلل الفيديو المرجعي إن كان متاحًا، ثم طبّق ما يلي:
+- استخرج بنية الصفحات
+- استخرج نمط الـ wizard أو dashboard أو side panels
+- استخرج طريقة عرض المعاينة
+- استخرج طريقة بناء التصدير
+- استخرج ترتيب عناصر التحكم
+- استخرج micro-interactions:
+  - loading states
+  - progress
+  - alerts
+  - success/failure
+  - live preview transitions
+- طوّر UX مكافئًا ومحسّنًا:
+  - أوضح
+  - أسرع
+  - أدق
+  - مناسب للعربية RTL
+  - أكثر احترافية للمدارس
+- إن تعارض أي جزء من الفيديو مع القيود الرسمية أو الأمان أو الدقة، التزم بالقيود الرسمية وليس بالفيديو.
+
+==================================================
+11) الوظائف الأساسية للموقع
+==================================================
+
+ابنِ كامل النظام بحيث يشمل:
+- Dashboard
+- Sources / Connections
+- Tenant Onboarding
+- Permission Diagnostics
+- Import Wizard
+- Mapping Templates
+- Students
+- Classes
+- Responses
+- Analysis
+- Pre/Post Matching
+- PDF Template Editor
+- Live Preview
+- Export Builder
+- Export Jobs
+- Audit Logs
+- Settings
+
+==================================================
+12) جوهر المنتج التعليمي نفسه
+==================================================
+
+حافظ على جوهر التطبيق المطلوب:
+- إدخال مصدر بيانات Forms
+- تحليل جميع الاستجابات
+- عرض معاينة حية
+- اختيار صف واحد أو عدة صفوف أو جميع الصفوف
+- اختيار طالب واحد أو عدة طلاب أو الجميع
+- دعم قبلي / بعدي / مقارنة
+- إنشاء PDF لكل طالب
+- تطبيق إعدادات موحدة على جميع PDF:
+  - شعار المدرسة
+  - اسم المدرسة
+  - اسم المدير
+  - اسم المعلم
+  - عنوان التقرير
+  - العنوان الفرعي
+  - السنة الدراسية
+  - المادة
+  - الألوان
+  - footer
+  - signatures
+- إظهار بيانات الطالب:
+  - الاسم
+  - الصف
+  - الرقم الشخصي
+  - الشعبة إن وجدت
+  - البريد إن وجد
+- عرض الاستجابات التفصيلية وتحليلها
+- دعم التحليل النصي الذكي بشكل منضبط مع الاحتفاظ بالنص الخام دائمًا
+
+==================================================
+13) خيارات التصدير والتنزيل المطلوبة
+==================================================
+
+ادعم هذه الخيارات حرفيًا:
+
+الخيار 1:
+StudentName.pdf
+
+الخيار 2:
+StudentName/
+  StudentName.pdf
+
+الخيار 3:
+ClassName/
+  StudentA/
+    StudentA.pdf
+  StudentB/
+    StudentB.pdf
+
+الخيار 4:
+All-Classes/
+  Class1/
+    StudentA/
+      StudentA.pdf
+    StudentB/
+      StudentB.pdf
+  Class2/
+    StudentC/
+      StudentC.pdf
+
+وأضف:
+- preview لشجرة المجلدات
+- expected files count
+- manifest.json
+- errors.json أو errors.csv
+- ZIP واحد أو ZIP لكل صف
+- retry failed exports
+- cancel export job
+- progress tracking حي
+
+==================================================
+14) دعم الاختبار القبلي والبعدي
+==================================================
+
+نفّذ:
+- Form واحد بحقل نوع الاختبار
+- أو Formين منفصلين
+- أو Import batches منفصلة
+
+matching strict priority:
+1. student ID
+2. email
+3. exact full name + class
+
+- لا تستخدم fuzzy matching تلقائيًا بلا مراجعة.
+- أي حالة غير موثوقة يجب أن تنتقل إلى Review Queue.
+- وفّر UI للمطابقة اليدوية.
+- أنشئ تقرير مقارنة قبلي/بعدي منسق جدًا.
+
+==================================================
+15) مولد PDF الاحترافي
+==================================================
+
+- استخدم HTML/CSS to PDF solution تدعم العربية RTL جيدًا.
+- embed fonts العربية.
+- A4.
+- multipage safe.
+- no clipping.
+- no overlap.
+- repeatable header/footer.
+- cards + sections + tables منظمة.
+- template editor حي.
+- live preview لطالب حقيقي.
+- apply globally.
+- versioning للقوالب.
+- reusable templates.
+
+==================================================
+16) التقنية المطلوبة
+==================================================
+
+استخدم:
+- Next.js + TypeScript
+- Tailwind + shadcn/ui أو equivalent
+- PostgreSQL + Prisma
+- Microsoft Entra ID auth
+- MSAL + official Microsoft SDKs
+- Redis + BullMQ
+- S3-compatible storage or local dev storage
+- Puppeteer or equivalent for PDF
+- React Hook Form + Zod
+- Vitest/Jest + Playwright
+- structured logging
+- secure secrets management
+- Docker / docker-compose
+- README + env.example
+
+الواجهة:
+- Arabic RTL first
+- responsive
+- accessible
+- clean admin UX
+- excellent empty/loading/error states
+
+==================================================
+17) نماذج البيانات الإضافية الخاصة بالتكامل المؤسسي
+==================================================
+
+أضف كيانات مثل:
+- TenantConnection
+- MicrosoftIdentity
+- RoleSnapshot
+- ConnectedSource
+- ConnectedWorkbook
+- ConnectedSharePointSite
+- GroupFormRegistry
+- PermissionDiagnosticRun
+- OwnershipTransferCase
+- PowerAutomateConnection
+- SyncRun
+- SyncCheckpoint
+- ImportBatch
+- Student
+- ClassRoom
+- Response
+- ResponseAnswer
+- AnalysisResult
+- PdfTemplate
+- ExportJob
+- AuditLog
+
+==================================================
+18) سلوك الفشل والمعالجة الذكية
+==================================================
+
+- إذا فشل تسجيل الدخول: اعرض سببًا واضحًا.
+- إذا الحساب ليس Work/School: اعرض أنه غير مدعوم لهذا المسار.
+- إذا لا توجد صلاحية على الملف: اعرض remediation.
+- إذا الرابط لا يكفي: لا توهم المستخدم بإمكانية الجلب الكامل.
+- إذا workbook غير متزامن أو تالف: اعرض fallback واضح.
+- إذا workbook عُدّل يدويًا أو نُقل: اعرض warning قوي.
+- إذا البيانات مجهولة: لا تنشئ تقارير مضللة.
+- إذا بعض التقارير فشلت: نفّذ partial success + artifacts errors.
+- إذا الفيديو المرجعي غير متاح: وثّق ذلك وواصل التنفيذ بدون هلوسة.
+- إذا مهمة إدارية لا تملك API رسميًا: استخدم guided admin flow + official deep link + audit log، لا تستخدم automation هش.
+
+==================================================
+19) الصفحات الجديدة الخاصة بالإدارة المؤسسية
+==================================================
+
+أنشئ صفحات إضافية:
+- Microsoft Tenant Onboarding
+- Admin Checklist
+- Permission Diagnostics
+- Connected Workbooks
+- Group Forms Registry
+- Ownership Transfer Assistant
+- Sync Health Monitor
+- Source Access Review
+- Security & Consent Center
+
+==================================================
+20) الاختبارات الإلزامية
+==================================================
+
+اختبر:
+- OIDC login
+- delegated file selection
+- workbook access rules
+- group form connection
+- upload workbook flow
+- Power Automate ingestion
+- anonymous response handling
+- identified / record-name handling
+- pre/post matching
+- export options 1/2/3/4
+- folder tree preview
+- PDF Arabic rendering
+- permission failure remediation
+- ownership transfer assisted flow
+- no unauthorized data leakage
+- last sync / retry behavior
+- partial export failure
+
+==================================================
+21) معايير القبول النهائية
+==================================================
+
+لا تعتبر المشروع منتهيًا إلا إذا:
+1. يستطيع مسؤول المدرسة تسجيل الدخول المؤسسي.
+2. يستطيع النظام تنفيذ onboarding تشخيصي حقيقي.
+3. لا يدّعي النظام وصولًا أوسع من الصلاحيات الفعلية.
+4. يستطيع المستخدم ربط workbook حي من OneDrive/SharePoint أو رفع نسخة Excel أو استخدام Power Automate.
+5. يستطيع النظام دعم group forms بشكل صحيح.
+6. عند غياب الصلاحية يعرض النظام remediation دقيقة بدل الفشل الغامض.
+7. المعاينة الحية تعمل.
+8. إعدادات PDF العالمية تطبق على جميع الملفات.
+9. خيارات التصدير الأربعة تعمل حرفيًا.
+10. ZIP سليم وشجرة الملفات صحيحة.
+11. الاختبار القبلي/البعدي يعمل بمطابقة موثوقة فقط.
+12. لا يتم اختراع هوية طالب مجهول.
+13. لا يوجد scraping أو private endpoints.
+14. لا يتم تعديل الـ workbook الحي.
+15. الكود جاهز للتشغيل ومرفق معه tests و README و env.example و Docker files.
+
+==================================================
+22) طريقة التسليم المطلوبة منك
+==================================================
+
+ابدأ بإظهار:
+1. Architecture overview
+2. Microsoft auth & permission architecture
+3. Official integration paths matrix
+4. UX flow map
+5. File tree
+6. Database schema
+7. Key sync flows
+8. Failure/remediation matrix
+
+ثم اكتب الكود الحقيقي المنظم:
+- app routes
+- auth
+- tenant onboarding
+- diagnostics
+- source connectors
+- import pipeline
+- mapping
+- live preview
+- PDF engine
+- export jobs
+- tests
+- README
+
+لا تعطِني pseudo-code فقط.
+لا تختصر الأجزاء الحرجة.
+لا تستخدم أي endpoint غير موثق.
+تحقق من edge cases.
+كن صارمًا جدًا في الاعتمادية، ودقيقًا جدًا في إدارة الصلاحيات، واحترافيًا جدًا في التجربة العربية RTL.

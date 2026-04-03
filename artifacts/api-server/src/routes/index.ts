@@ -7,10 +7,14 @@ import classroomsRouter from "./classrooms";
 import dashboardRouter from "./dashboard";
 import templatesRouter from "./templates";
 import responsesRouter from "./responses";
+import authRouter from "./auth";
+import microsoftGraphRouter from "./microsoft-graph";
 
 const router: IRouter = Router();
 
 router.use(healthRouter);
+router.use(authRouter);
+router.use(microsoftGraphRouter);
 router.use(uploadRouter);
 router.use(batchesRouter);
 router.use(studentsRouter);
