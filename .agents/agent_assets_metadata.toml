@@ -1,0 +1,32 @@
+uploads = []
+generated = []
+
+[[outputs]]
+id = "uvT63gv7Di4IGesiQGiD_"
+uri = "file://artifacts/arabic-website/public/images/abstract-luxury.jpg"
+type = "image"
+title = "Abstract luxury background, dark red burgundy gradient, soft silk texture, elegant flowing shapes"
+
+[[outputs]]
+id = "zrwI3c-8LBO_-Oa-mDWrY"
+uri = "file://artifacts/arabic-website/public/images/service-ui.jpg"
+type = "image"
+title = "modern minimal UI UX design wireframes on dark screen glowing with warm light"
+
+[[outputs]]
+id = "EWFS7yVZ8ExcJgMmYK_EM"
+uri = "file://artifacts/arabic-website/public/images/service-dev.jpg"
+type = "image"
+title = "developer coding on laptop in dark room with warm glowing lights professional"
+
+[[outputs]]
+id = "ud3vdSaqFkjXJuUWm2nul"
+uri = "file://artifacts/arabic-website/public/images/service-branding.jpg"
+type = "image"
+title = "elegant luxury brand identity design stationery mockup on dark background gold foil"
+
+[[outputs]]
+id = "tQQNdr0n6iskvrPJBcVTx"
+uri = "file://artifacts/arabic-website/public/images/hero-architecture.jpg"
+type = "image"
+title = "luxury arabic interior design dark modern with gold lighting"

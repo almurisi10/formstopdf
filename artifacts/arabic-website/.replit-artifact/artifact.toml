@@ -1,0 +1,31 @@
+kind = "web"
+previewPath = "/"
+title = "الموقع الرئيسي"
+version = "1.0.0"
+id = "artifacts/arabic-website"
+router = "path"
+
+[[integratedSkills]]
+name = "react-vite"
+version = "1.0.0"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 24808
+
+[services.development]
+run = "pnpm --filter @workspace/arabic-website run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/arabic-website", "run", "build" ]
+publicDir = "artifacts/arabic-website/dist/public"
+serve = "static"
+
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+
+[services.env]
+PORT = "24808"
+BASE_PATH = "/"
