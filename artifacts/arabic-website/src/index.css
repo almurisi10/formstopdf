@@ -1,3 +1,4 @@
+@import url('https://fonts.googleapis.com/css2?family=Cairo:wght@300;400;600;700;900&display=swap');
 @import "tailwindcss";
 @import "tw-animate-css";
 @plugin "@tailwindcss/typography";
@@ -50,9 +51,9 @@
   --color-sidebar-accent-border: var(--sidebar-accent-border);
   --color-sidebar-ring: hsl(var(--sidebar-ring));
 
-  --font-sans: "Cairo", var(--app-font-sans);
-  --font-serif: var(--app-font-serif);
-  --font-mono: var(--app-font-mono);
+  --font-sans: 'Cairo', sans-serif;
+  --font-serif: 'Cairo', serif;
+  --font-mono: 'Cairo', monospace;
 
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
@@ -60,75 +61,90 @@
   --radius-xl: calc(var(--radius) + 4px);
 }
 
-/* Base Light Mode - Not really used as we force dark mode, but good to have a sensible fallback */
 :root {
-  --background: 45 20% 98%; /* Cream/warm white */
-  --foreground: 220 30% 10%;
+  /* Deep Teal / Navy & Gold Theme - Light Mode */
+  --background: 180 20% 98%;
+  --foreground: 180 50% 15%;
   
-  --card: 45 20% 98%;
-  --card-foreground: 220 30% 10%;
-  --card-border: 45 20% 85%;
+  --card: 0 0% 100%;
+  --card-foreground: 180 50% 15%;
+  --card-border: 180 20% 90%;
   
-  --popover: 45 20% 98%;
-  --popover-foreground: 220 30% 10%;
-  --popover-border: 45 20% 85%;
+  --popover: 0 0% 100%;
+  --popover-foreground: 180 50% 15%;
+  --popover-border: 180 20% 90%;
   
-  --primary: 43 74% 49%; /* Deep Gold */
+  --primary: 180 72% 18%; /* Deep Teal #0d4f4f */
   --primary-foreground: 0 0% 100%;
   
-  --secondary: 350 40% 30%; /* Burgundy/Deep Red */
+  --secondary: 44 55% 55%; /* Gold #c8a951 */
   --secondary-foreground: 0 0% 100%;
   
-  --muted: 45 20% 90%;
-  --muted-foreground: 45 10% 40%;
+  --muted: 180 20% 92%;
+  --muted-foreground: 180 15% 45%;
   
-  --accent: 43 74% 49%;
-  --accent-foreground: 0 0% 100%;
+  --accent: 44 55% 55%;
+  --accent-foreground: 180 72% 18%;
   
-  --destructive: 0 84% 60%;
+  --destructive: 0 70% 50%;
   --destructive-foreground: 0 0% 100%;
   
-  --border: 45 20% 85%;
-  --input: 45 20% 85%;
-  --ring: 43 74% 49%;
+  --border: 180 20% 90%;
+  --input: 180 20% 90%;
+  --ring: 180 72% 18%;
 
-  --app-font-sans: 'Inter', sans-serif;
-  --app-font-serif: Georgia, serif;
-  --app-font-mono: Menlo, monospace;
-  --radius: .5rem; /* 8px */
+  --sidebar: 180 72% 18%;
+  --sidebar-foreground: 0 0% 100%;
+  --sidebar-border: 180 72% 15%;
+  --sidebar-primary: 44 55% 55%;
+  --sidebar-primary-foreground: 180 72% 18%;
+  --sidebar-accent: 180 72% 24%;
+  --sidebar-accent-foreground: 0 0% 100%;
+  --sidebar-ring: 44 55% 55%;
+
+  --radius: 0.5rem;
 }
 
 .dark {
-  /* Dark Luxury Theme - Burgundy, Deep Charcoal, Gold */
-  --background: 220 20% 6%; /* Deep Charcoal */
-  --foreground: 45 20% 95%; /* Cream text */
+  /* Dark Mode */
+  --background: 180 50% 8%;
+  --foreground: 180 20% 95%;
   
-  --card: 220 20% 8%;
-  --card-foreground: 45 20% 95%;
-  --card-border: 43 30% 20%; /* Subtle gold-tinted border */
+  --card: 180 50% 10%;
+  --card-foreground: 180 20% 95%;
+  --card-border: 180 50% 15%;
   
-  --popover: 220 20% 8%;
-  --popover-foreground: 45 20% 95%;
-  --popover-border: 43 30% 20%;
+  --popover: 180 50% 10%;
+  --popover-foreground: 180 20% 95%;
+  --popover-border: 180 50% 15%;
   
-  --primary: 43 74% 49%; /* Luxury Gold */
-  --primary-foreground: 220 30% 10%; /* Dark text on gold */
+  --primary: 44 55% 55%; /* Gold in dark mode */
+  --primary-foreground: 180 72% 18%;
   
-  --secondary: 350 40% 25%; /* Deep Burgundy */
-  --secondary-foreground: 45 20% 95%; /* Cream text on burgundy */
+  --secondary: 180 72% 18%;
+  --secondary-foreground: 0 0% 100%;
   
-  --muted: 220 15% 15%;
-  --muted-foreground: 45 15% 65%;
+  --muted: 180 30% 15%;
+  --muted-foreground: 180 15% 65%;
   
-  --accent: 350 40% 30%; /* Rich Burgundy for accents */
-  --accent-foreground: 45 20% 95%;
+  --accent: 180 72% 24%;
+  --accent-foreground: 44 55% 55%;
   
   --destructive: 0 62% 40%;
-  --destructive-foreground: 45 20% 95%;
+  --destructive-foreground: 0 0% 100%;
   
-  --border: 220 15% 20%;
-  --input: 220 15% 15%;
-  --ring: 43 74% 49%;
+  --border: 180 30% 15%;
+  --input: 180 30% 15%;
+  --ring: 44 55% 55%;
+
+  --sidebar: 180 50% 10%;
+  --sidebar-foreground: 180 20% 95%;
+  --sidebar-border: 180 50% 15%;
+  --sidebar-primary: 44 55% 55%;
+  --sidebar-primary-foreground: 180 72% 18%;
+  --sidebar-accent: 180 50% 15%;
+  --sidebar-accent-foreground: 44 55% 55%;
+  --sidebar-ring: 44 55% 55%;
 }
 
 @layer base {
@@ -141,49 +157,4 @@
     direction: rtl;
     text-align: right;
   }
-}
-
-/* Custom scrollbar for luxury feel */
-::-webkit-scrollbar {
-  width: 10px;
-}
-::-webkit-scrollbar-track {
-  background: hsl(var(--background));
-}
-::-webkit-scrollbar-thumb {
-  background: hsl(var(--primary) / 0.3);
-  border-radius: 5px;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: hsl(var(--primary) / 0.6);
-}
-
-.text-gradient-gold {
-  background: linear-gradient(135deg, #d4af37 0%, #f9f5e8 50%, #aa8425 100%);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  background-clip: text;
-}
-
-.bg-gradient-dark {
-  background: linear-gradient(180deg, hsl(220 20% 6%) 0%, hsl(220 20% 4%) 100%);
-}
-
-.bg-pattern-subtle {
-  background-image: radial-gradient(hsl(var(--primary) / 0.1) 1px, transparent 1px);
-  background-size: 40px 40px;
-}
-
-/* Grain noise overlay */
-.bg-noise {
-  position: relative;
-}
-.bg-noise::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  z-index: 10;
-  opacity: 0.03;
-  pointer-events: none;
-  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='noiseFilter'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.65' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noiseFilter)'/%3E%3C/svg%3E");
 }

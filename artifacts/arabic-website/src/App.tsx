@@ -4,15 +4,37 @@ import { Toaster } from "@/components/ui/toaster";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import NotFound from "@/pages/not-found";
 import Home from "@/pages/Home";
+import Import from "@/pages/Import";
+import Students from "@/pages/Students";
+import Classrooms from "@/pages/Classrooms";
+import ClassComparison from "@/pages/ClassComparison";
+import Settings from "@/pages/Settings";
+import Export from "@/pages/Export";
+import { Layout } from "@/components/layout/Layout";
 
-const queryClient = new QueryClient();
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      retry: false,
+      refetchOnWindowFocus: false,
+    },
+  },
+});
 
 function Router() {
   return (
-    <Switch>
-      <Route path="/" component={Home} />
-      <Route component={NotFound} />
-    </Switch>
+    <Layout>
+      <Switch>
+        <Route path="/" component={Home} />
+        <Route path="/import" component={Import} />
+        <Route path="/students" component={Students} />
+        <Route path="/classrooms" component={Classrooms} />
+        <Route path="/classrooms/:classId" component={ClassComparison} />
+        <Route path="/settings" component={Settings} />
+        <Route path="/export" component={Export} />
+        <Route component={NotFound} />
+      </Switch>
+    </Layout>
   );
 }
 

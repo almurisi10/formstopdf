@@ -3,13 +3,25 @@ info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
   version: 0.1.0
-  description: API specification
+  description: Student Forms Analysis System API
 servers:
   - url: /api
     description: Base API path
 tags:
   - name: health
     description: Health operations
+  - name: batches
+    description: Import batch operations
+  - name: students
+    description: Student operations
+  - name: classrooms
+    description: Classroom operations
+  - name: dashboard
+    description: Dashboard statistics
+  - name: templates
+    description: Report template operations
+  - name: responses
+    description: Response operations
 paths:
   /healthz:
     get:
@@ -24,6 +36,350 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/HealthStatus"
+
+  /batches:
+    get:
+      operationId: listBatches
+      tags: [batches]
+      summary: List all import batches
+      responses:
+        "200":
+          description: List of import batches
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ImportBatch"
+
+  /batches/{batchId}:
+    get:
+      operationId: getBatch
+      tags: [batches]
+      summary: Get import batch details
+      parameters:
+        - name: batchId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Batch details with parsed data
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImportBatchDetail"
+        "404":
+          description: Batch not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      operationId: deleteBatch
+      tags: [batches]
+      summary: Delete an import batch
+      parameters:
+        - name: batchId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "204":
+          description: Deleted
+
+  /batches/{batchId}/mapping:
+    put:
+      operationId: saveBatchMapping
+      tags: [batches]
+      summary: Save field mapping for a batch
+      parameters:
+        - name: batchId
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FieldMapping"
+      responses:
+        "200":
+          description: Mapping saved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImportBatch"
+
+  /batches/{batchId}/process:
+    post:
+      operationId: processBatch
+      tags: [batches]
+      summary: Process batch with mapping to create students and responses
+      parameters:
+        - name: batchId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Processing result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProcessResult"
+
+  /students:
+    get:
+      operationId: listStudents
+      tags: [students]
+      summary: List students with filters
+      parameters:
+        - name: classroomId
+          in: query
+          schema:
+            type: integer
+        - name: batchId
+          in: query
+          schema:
+            type: integer
+        - name: search
+          in: query
+          schema:
+            type: string
+        - name: testType
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: List of students
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/StudentWithResponses"
+
+  /students/{studentId}:
+    get:
+      operationId: getStudent
+      tags: [students]
+      summary: Get student details with responses
+      parameters:
+        - name: studentId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Student details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StudentDetail"
+        "404":
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /classrooms:
+    get:
+      operationId: listClassrooms
+      tags: [classrooms]
+      summary: List classrooms
+      parameters:
+        - name: batchId
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: List of classrooms
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ClassRoom"
+
+  /classrooms/{classId}/comparison:
+    get:
+      operationId: getClassComparison
+      tags: [classrooms]
+      summary: Get pre/post test comparison for a class
+      parameters:
+        - name: classId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Comparison data
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClassComparison"
+        "404":
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /classrooms/{classId}/stats:
+    get:
+      operationId: getClassStats
+      tags: [classrooms]
+      summary: Get statistics for a class
+      parameters:
+        - name: classId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Class statistics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClassStats"
+
+  /responses:
+    get:
+      operationId: listResponses
+      tags: [responses]
+      summary: List responses with filters
+      parameters:
+        - name: studentId
+          in: query
+          schema:
+            type: integer
+        - name: classroomId
+          in: query
+          schema:
+            type: integer
+        - name: testType
+          in: query
+          schema:
+            type: string
+        - name: batchId
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: List of responses
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ResponseItem"
+
+  /dashboard/stats:
+    get:
+      operationId: getDashboardStats
+      tags: [dashboard]
+      summary: Get dashboard statistics
+      responses:
+        "200":
+          description: Dashboard statistics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DashboardStats"
+
+  /dashboard/recent-batches:
+    get:
+      operationId: getRecentBatches
+      tags: [dashboard]
+      summary: Get recent import batches
+      responses:
+        "200":
+          description: Recent batches
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ImportBatch"
+
+  /dashboard/warnings:
+    get:
+      operationId: getDashboardWarnings
+      tags: [dashboard]
+      summary: Get system warnings
+      responses:
+        "200":
+          description: List of warnings
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Warning"
+
+  /report-template:
+    get:
+      operationId: getReportTemplate
+      tags: [templates]
+      summary: Get current report template settings
+      responses:
+        "200":
+          description: Report template
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReportTemplate"
+    put:
+      operationId: updateReportTemplate
+      tags: [templates]
+      summary: Update report template settings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateReportTemplate"
+      responses:
+        "200":
+          description: Updated template
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReportTemplate"
+
+  /comparison/all:
+    get:
+      operationId: getAllComparison
+      tags: [classrooms]
+      summary: Get comparison data for all classes
+      parameters:
+        - name: batchId
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: All classes comparison
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ClassComparison"
+
 components:
   schemas:
     HealthStatus:
@@ -34,3 +390,477 @@ components:
       required:
         - status
 
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+      required:
+        - error
+
+    ImportBatch:
+      type: object
+      properties:
+        id:
+          type: integer
+        filename:
+          type: string
+        status:
+          type: string
+        totalRows:
+          type: integer
+        createdAt:
+          type: string
+          format: date-time
+      required:
+        - id
+        - filename
+        - status
+        - createdAt
+
+    ImportBatchDetail:
+      type: object
+      properties:
+        id:
+          type: integer
+        filename:
+          type: string
+        status:
+          type: string
+        totalRows:
+          type: integer
+        columns:
+          type: array
+          items:
+            type: string
+        sampleData:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        mapping:
+          $ref: "#/components/schemas/FieldMapping"
+        createdAt:
+          type: string
+          format: date-time
+      required:
+        - id
+        - filename
+        - status
+        - createdAt
+
+    FieldMapping:
+      type: object
+      properties:
+        studentName:
+          type: string
+        className:
+          type: string
+        studentNumber:
+          type: ["string", "null"]
+        email:
+          type: ["string", "null"]
+        testType:
+          type: ["string", "null"]
+        score:
+          type: ["string", "null"]
+        totalScore:
+          type: ["string", "null"]
+        responseDate:
+          type: ["string", "null"]
+        preTestValue:
+          type: ["string", "null"]
+        postTestValue:
+          type: ["string", "null"]
+      required:
+        - studentName
+        - className
+
+    ProcessResult:
+      type: object
+      properties:
+        success:
+          type: boolean
+        studentsCreated:
+          type: integer
+        responsesCreated:
+          type: integer
+        classroomsCreated:
+          type: integer
+        warnings:
+          type: array
+          items:
+            type: string
+        duplicatesFound:
+          type: integer
+        missingFields:
+          type: integer
+      required:
+        - success
+        - studentsCreated
+        - responsesCreated
+        - classroomsCreated
+
+    Student:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        studentNumber:
+          type: ["string", "null"]
+        email:
+          type: ["string", "null"]
+        classroomId:
+          type: ["integer", "null"]
+        className:
+          type: ["string", "null"]
+        batchId:
+          type: integer
+      required:
+        - id
+        - name
+        - batchId
+
+    StudentWithResponses:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        studentNumber:
+          type: ["string", "null"]
+        email:
+          type: ["string", "null"]
+        classroomId:
+          type: ["integer", "null"]
+        className:
+          type: ["string", "null"]
+        batchId:
+          type: integer
+        preScore:
+          type: ["number", "null"]
+        postScore:
+          type: ["number", "null"]
+        difference:
+          type: ["number", "null"]
+        status:
+          type: ["string", "null"]
+      required:
+        - id
+        - name
+        - batchId
+
+    StudentDetail:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        studentNumber:
+          type: ["string", "null"]
+        email:
+          type: ["string", "null"]
+        classroomId:
+          type: ["integer", "null"]
+        className:
+          type: ["string", "null"]
+        batchId:
+          type: integer
+        responses:
+          type: array
+          items:
+            $ref: "#/components/schemas/ResponseItem"
+      required:
+        - id
+        - name
+        - batchId
+        - responses
+
+    ClassRoom:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        studentCount:
+          type: integer
+        batchId:
+          type: integer
+      required:
+        - id
+        - name
+        - studentCount
+        - batchId
+
+    ResponseItem:
+      type: object
+      properties:
+        id:
+          type: integer
+        studentId:
+          type: integer
+        studentName:
+          type: ["string", "null"]
+        testType:
+          type: ["string", "null"]
+        score:
+          type: ["number", "null"]
+        totalScore:
+          type: ["number", "null"]
+        answers:
+          type: ["object", "null"]
+          additionalProperties: true
+        rawData:
+          type: ["object", "null"]
+          additionalProperties: true
+        responseDate:
+          type: ["string", "null"]
+          format: date-time
+        batchId:
+          type: integer
+      required:
+        - id
+        - studentId
+        - batchId
+
+    ClassStats:
+      type: object
+      properties:
+        classId:
+          type: integer
+        className:
+          type: string
+        studentCount:
+          type: integer
+        preAverage:
+          type: number
+        postAverage:
+          type: number
+        improvementRate:
+          type: number
+        beneficiaryPercentage:
+          type: number
+        preMedian:
+          type: number
+        postMedian:
+          type: number
+        stdDeviation:
+          type: number
+        highestImprovement:
+          type: number
+        biggestDecline:
+          type: number
+        highestImprovementStudent:
+          type: ["string", "null"]
+        biggestDeclineStudent:
+          type: ["string", "null"]
+        improvedCount:
+          type: integer
+        declinedCount:
+          type: integer
+        stableCount:
+          type: integer
+      required:
+        - classId
+        - className
+        - studentCount
+
+    ComparisonStudent:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        studentNumber:
+          type: ["string", "null"]
+        preScore:
+          type: ["number", "null"]
+        postScore:
+          type: ["number", "null"]
+        difference:
+          type: number
+        status:
+          type: string
+      required:
+        - id
+        - name
+        - difference
+        - status
+
+    ClassComparison:
+      type: object
+      properties:
+        classId:
+          type: integer
+        className:
+          type: string
+        stats:
+          $ref: "#/components/schemas/ClassStats"
+        students:
+          type: array
+          items:
+            $ref: "#/components/schemas/ComparisonStudent"
+      required:
+        - classId
+        - className
+        - stats
+        - students
+
+    DashboardStats:
+      type: object
+      properties:
+        totalStudents:
+          type: integer
+        totalResponses:
+          type: integer
+        totalClassrooms:
+          type: integer
+        totalBatches:
+          type: integer
+        completionRate:
+          type: number
+        studentsNeedingReview:
+          type: integer
+        duplicateStudents:
+          type: integer
+      required:
+        - totalStudents
+        - totalResponses
+        - totalClassrooms
+        - totalBatches
+
+    Warning:
+      type: object
+      properties:
+        id:
+          type: string
+        type:
+          type: string
+        message:
+          type: string
+        severity:
+          type: string
+        details:
+          type: ["string", "null"]
+      required:
+        - id
+        - type
+        - message
+        - severity
+
+    ReportTemplate:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        schoolName:
+          type: ["string", "null"]
+        directorName:
+          type: ["string", "null"]
+        teacherName:
+          type: ["string", "null"]
+        title:
+          type: ["string", "null"]
+        subtitle:
+          type: ["string", "null"]
+        academicYear:
+          type: ["string", "null"]
+        semester:
+          type: ["string", "null"]
+        subject:
+          type: ["string", "null"]
+        stage:
+          type: ["string", "null"]
+        logoUrl:
+          type: ["string", "null"]
+        primaryColor:
+          type: string
+        secondaryColor:
+          type: ["string", "null"]
+        footer:
+          type: ["string", "null"]
+        confidentialityNote:
+          type: ["string", "null"]
+        testScore:
+          type: number
+        showAnalysis:
+          type: boolean
+        showRawText:
+          type: boolean
+        fileNamePattern:
+          type: string
+        folderNamePattern:
+          type: string
+        educationAdmin:
+          type: ["string", "null"]
+        region:
+          type: ["string", "null"]
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+      required:
+        - id
+        - name
+        - primaryColor
+        - testScore
+        - showAnalysis
+        - showRawText
+        - fileNamePattern
+        - folderNamePattern
+
+    UpdateReportTemplate:
+      type: object
+      properties:
+        schoolName:
+          type: ["string", "null"]
+        directorName:
+          type: ["string", "null"]
+        teacherName:
+          type: ["string", "null"]
+        title:
+          type: ["string", "null"]
+        subtitle:
+          type: ["string", "null"]
+        academicYear:
+          type: ["string", "null"]
+        semester:
+          type: ["string", "null"]
+        subject:
+          type: ["string", "null"]
+        stage:
+          type: ["string", "null"]
+        logoUrl:
+          type: ["string", "null"]
+        primaryColor:
+          type: string
+        secondaryColor:
+          type: ["string", "null"]
+        footer:
+          type: ["string", "null"]
+        confidentialityNote:
+          type: ["string", "null"]
+        testScore:
+          type: number
+        showAnalysis:
+          type: boolean
+        showRawText:
+          type: boolean
+        fileNamePattern:
+          type: string
+        folderNamePattern:
+          type: string
+        educationAdmin:
+          type: ["string", "null"]
+        region:
+          type: ["string", "null"]
