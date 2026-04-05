@@ -46,8 +46,6 @@ const SCOPES = [
   "Files.Read",
   "Files.Read.All",
   "Sites.Read.All",
-  "Forms.Read",
-  "Forms.ReadWrite",
 ];
 
 const router: IRouter = Router();
