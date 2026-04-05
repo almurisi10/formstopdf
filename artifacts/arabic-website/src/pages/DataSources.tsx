@@ -215,7 +215,10 @@ export default function DataSources() {
     setImporting(false);
   };
 
-  const validateLink = () => {
+  const [formsFiles, setFormsFiles] = useState<any[]>([]);
+  const [formsImporting, setFormsImporting] = useState(false);
+
+  const validateLink = async () => {
     if (!formLink) return;
     const isFormsLink = formLink.includes("forms.office.com") || formLink.includes("forms.microsoft.com");
     const isSharePointLink = formLink.includes("sharepoint.com");
@@ -225,10 +228,71 @@ export default function DataSources() {
       setLinkValidation({
         type: "forms",
         valid: true,
+        loading: true,
         message: "تم التعرف على رابط Microsoft Forms",
-        recommendation: "رابط Forms لا يكفي وحده للوصول المباشر للبيانات. استخدم أحد المسارات المدعومة:",
-        alternatives: ["onedrive", "sharepoint", "upload"],
+        recommendation: "جاري البحث عن ملف الاستجابات في OneDrive...",
       });
+      setFormsFiles([]);
+
+      try {
+        const res = await fetch(`${apiBase}/graph/import-forms-link`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "include",
+          body: JSON.stringify({ formsUrl: formLink }),
+        });
+        const data = await res.json();
+
+        if (data.status === "imported") {
+          toast({ title: "تم الاستيراد", description: `تم استيراد ${data.batch.totalRows} استجابة بنجاح` });
+          navigate("/import");
+          return;
+        }
+
+        if (data.status === "multiple_files") {
+          setFormsFiles(data.files);
+          setLinkValidation({
+            type: "forms",
+            valid: true,
+            loading: false,
+            message: "تم العثور على ملفات Forms",
+            recommendation: data.message,
+          });
+          return;
+        }
+
+        if (data.status === "no_files") {
+          setLinkValidation({
+            type: "forms",
+            valid: true,
+            loading: false,
+            message: "لم يتم العثور على ملفات",
+            recommendation: data.suggestion || data.message,
+            alternatives: ["onedrive", "upload"],
+          });
+          return;
+        }
+
+        if (data.error) {
+          setLinkValidation({
+            type: "forms",
+            valid: false,
+            loading: false,
+            message: "خطأ",
+            recommendation: data.error,
+            alternatives: ["onedrive", "upload"],
+          });
+        }
+      } catch {
+        setLinkValidation({
+          type: "forms",
+          valid: false,
+          loading: false,
+          message: "فشل الاتصال",
+          recommendation: "تعذر الاتصال بالخادم. تأكد من تسجيل الدخول وحاول مرة أخرى.",
+          alternatives: ["onedrive", "upload"],
+        });
+      }
     } else if (isSharePointLink) {
       setLinkValidation({
         type: "sharepoint",
@@ -254,6 +318,34 @@ export default function DataSources() {
         alternatives: ["upload"],
       });
     }
+  };
+
+  const importFormsFile = async (file: any) => {
+    setFormsImporting(true);
+    try {
+      const res = await fetch(`${apiBase}/graph/import-forms-file`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({
+          fileId: file.id,
+          fileName: file.name,
+          formName: file.formName,
+          webUrl: file.webUrl,
+          formsUrl: formLink,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data.status === "imported") {
+        toast({ title: "تم الاستيراد", description: `تم استيراد ${data.batch.totalRows} استجابة بنجاح` });
+        navigate("/import");
+      } else {
+        toast({ title: "خطأ", description: data.error || "فشل الاستيراد", variant: "destructive" });
+      }
+    } catch {
+      toast({ title: "خطأ", description: "فشل استيراد الملف", variant: "destructive" });
+    }
+    setFormsImporting(false);
   };
 
   if (!authenticated) {
@@ -334,7 +426,9 @@ export default function DataSources() {
               {linkValidation && (
                 <div className={`p-4 rounded-lg border ${linkValidation.valid ? "bg-blue-50 border-blue-200" : "bg-amber-50 border-amber-200"}`}>
                   <div className="flex items-center gap-2 mb-2">
-                    {linkValidation.valid ? (
+                    {linkValidation.loading ? (
+                      <Loader2 className="w-5 h-5 text-blue-600 animate-spin" />
+                    ) : linkValidation.valid ? (
                       <CheckCircle2 className="w-5 h-5 text-blue-600" />
                     ) : (
                       <AlertCircle className="w-5 h-5 text-amber-600" />
@@ -342,23 +436,56 @@ export default function DataSources() {
                     <span className="font-semibold">{linkValidation.message}</span>
                   </div>
                   <p className="text-sm text-muted-foreground mb-3">{linkValidation.recommendation}</p>
-                  <div className="flex gap-2 flex-wrap">
-                    {linkValidation.alternatives?.map((alt: string) => {
-                      const pathInfo = accessPaths.find((p) => p.id === alt);
-                      return pathInfo ? (
-                        <Button
-                          key={alt}
-                          variant="outline"
-                          size="sm"
-                          onClick={() => handlePathSelect(alt)}
-                          className="gap-2"
+
+                  {formsFiles.length > 0 && (
+                    <div className="space-y-2 mb-3">
+                      {formsFiles.map((file: any) => (
+                        <div
+                          key={file.id}
+                          className="flex items-center justify-between p-3 bg-white rounded-lg border cursor-pointer hover:border-primary/40 transition-colors"
+                          onClick={() => !formsImporting && importFormsFile(file)}
                         >
-                          <pathInfo.icon className="w-4 h-4" />
-                          {pathInfo.title}
-                        </Button>
-                      ) : null;
-                    })}
-                  </div>
+                          <div className="flex items-center gap-3">
+                            <div className="p-2 rounded-lg bg-emerald-50">
+                              <FileSpreadsheet className="w-5 h-5 text-emerald-600" />
+                            </div>
+                            <div>
+                              <p className="font-medium text-sm">{file.name}</p>
+                              <p className="text-xs text-muted-foreground">
+                                {file.parentFolder && `📁 ${file.parentFolder}`}
+                                {file.lastModified && ` • ${new Date(file.lastModified).toLocaleDateString("ar-SA")}`}
+                              </p>
+                            </div>
+                          </div>
+                          {formsImporting ? (
+                            <Loader2 className="w-4 h-4 animate-spin text-primary" />
+                          ) : (
+                            <Badge variant="outline" className="text-emerald-600 border-emerald-200">استيراد</Badge>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {linkValidation.alternatives && (
+                    <div className="flex gap-2 flex-wrap">
+                      {linkValidation.alternatives.map((alt: string) => {
+                        const pathInfo = accessPaths.find((p) => p.id === alt);
+                        return pathInfo ? (
+                          <Button
+                            key={alt}
+                            variant="outline"
+                            size="sm"
+                            onClick={() => handlePathSelect(alt)}
+                            className="gap-2"
+                          >
+                            <pathInfo.icon className="w-4 h-4" />
+                            {pathInfo.title}
+                          </Button>
+                        ) : null;
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
             </CardContent>

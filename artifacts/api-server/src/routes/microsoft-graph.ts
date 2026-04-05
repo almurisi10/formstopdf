@@ -211,6 +211,280 @@ router.post("/graph/import-workbook", async (req, res): Promise<void> => {
   }
 });
 
+router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
+  const accessToken = getAccessToken(req);
+  const identityId = getIdentityId(req);
+  if (!accessToken) {
+    res.status(401).json({ error: "Not authenticated" });
+    return;
+  }
+
+  const { formsUrl } = req.body;
+  if (!formsUrl) {
+    res.status(400).json({ error: "Missing formsUrl" });
+    return;
+  }
+
+  try {
+    let formsExcelFiles: any[] = [];
+
+    const formsFolderPaths = [
+      "Microsoft Forms",
+      "المستندات/Microsoft Forms",
+      "Documents/Microsoft Forms",
+    ];
+
+    for (const folderPath of formsFolderPaths) {
+      try {
+        const folderUrl = `https://graph.microsoft.com/v1.0/me/drive/root:/${encodeURIComponent(folderPath)}:/children?$select=id,name,size,lastModifiedDateTime,webUrl,file,folder&$top=100`;
+        const folderData = await graphFetch(accessToken, folderUrl);
+        const items = folderData.value || [];
+        for (const item of items) {
+          if (item.folder) {
+            try {
+              const subUrl = `https://graph.microsoft.com/v1.0/me/drive/items/${item.id}/children?$select=id,name,size,lastModifiedDateTime,webUrl,file&$top=50`;
+              const subData = await graphFetch(accessToken, subUrl);
+              const excelFiles = (subData.value || []).filter((f: any) =>
+                f.name?.match(/\.(xlsx|xls)$/i)
+              );
+              formsExcelFiles.push(
+                ...excelFiles.map((f: any) => ({
+                  id: f.id,
+                  name: f.name,
+                  formName: item.name,
+                  size: f.size,
+                  lastModified: f.lastModifiedDateTime,
+                  webUrl: f.webUrl,
+                  parentFolder: item.name,
+                }))
+              );
+            } catch (_e) {}
+          } else if (item.name?.match(/\.(xlsx|xls)$/i)) {
+            formsExcelFiles.push({
+              id: item.id,
+              name: item.name,
+              formName: item.name.replace(/\.(xlsx|xls)$/i, ""),
+              size: item.size,
+              lastModified: item.lastModifiedDateTime,
+              webUrl: item.webUrl,
+              parentFolder: folderPath,
+            });
+          }
+        }
+        if (formsExcelFiles.length > 0) break;
+      } catch (_e) {}
+    }
+
+    if (formsExcelFiles.length === 0) {
+      try {
+        const searchUrl = `https://graph.microsoft.com/v1.0/me/drive/root/search(q='Microsoft Forms')?$select=id,name,size,lastModifiedDateTime,webUrl,file,parentReference&$top=30`;
+        const searchData = await graphFetch(accessToken, searchUrl);
+        const excelResults = (searchData.value || []).filter(
+          (f: any) => f.name?.match(/\.(xlsx|xls)$/i) && f.file
+        );
+        formsExcelFiles.push(
+          ...excelResults.map((f: any) => ({
+            id: f.id,
+            name: f.name,
+            formName: f.name.replace(/\.(xlsx|xls)$/i, ""),
+            size: f.size,
+            lastModified: f.lastModifiedDateTime,
+            webUrl: f.webUrl,
+            parentFolder: f.parentReference?.path || "",
+          }))
+        );
+      } catch (_e) {}
+    }
+
+    if (formsExcelFiles.length === 0) {
+      res.json({
+        status: "no_files",
+        message: "لم يتم العثور على ملفات Excel مرتبطة بـ Microsoft Forms في OneDrive الخاص بك",
+        suggestion: "تأكد من فتح نموذج Forms والضغط على 'فتح في Excel' من علامة الاستجابات أولاً",
+        files: [],
+      });
+      return;
+    }
+
+    if (formsExcelFiles.length === 1) {
+      const file = formsExcelFiles[0];
+      const contentUrl = `https://graph.microsoft.com/v1.0/me/drive/items/${file.id}/content`;
+      const contentRes = await fetch(contentUrl, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+
+      if (!contentRes.ok) {
+        throw new Error(`فشل تحميل الملف: ${contentRes.status}`);
+      }
+
+      const buffer = Buffer.from(await contentRes.arrayBuffer());
+      const XLSX = await import("xlsx");
+      const workbook = XLSX.read(buffer, { type: "buffer", cellDates: true });
+      const sheetName = workbook.SheetNames[0];
+      if (!sheetName) {
+        res.status(400).json({ error: "الملف لا يحتوي على أي ورقة عمل" });
+        return;
+      }
+
+      const sheet = workbook.Sheets[sheetName];
+      const jsonData = XLSX.utils.sheet_to_json(sheet, { defval: "" }) as Record<string, unknown>[];
+
+      if (jsonData.length === 0) {
+        res.status(400).json({ error: "الملف لا يحتوي على بيانات" });
+        return;
+      }
+
+      const columns = Object.keys(jsonData[0] || {});
+      const sampleData = jsonData.slice(0, 5);
+
+      const [batch] = await db
+        .insert(importBatchesTable)
+        .values({
+          filename: file.name,
+          status: "parsed",
+          totalRows: jsonData.length,
+          columns: columns as unknown as Record<string, unknown>,
+          sampleData: sampleData as unknown as Record<string, unknown>,
+          rawData: jsonData as unknown as Record<string, unknown>,
+        })
+        .returning();
+
+      if (identityId) {
+        await db.insert(connectedSourcesTable).values({
+          identityId,
+          sourceType: "forms_link",
+          name: file.formName || file.name,
+          itemId: file.id,
+          webUrl: file.webUrl || formsUrl,
+          syncStatus: "imported",
+          lastSyncAt: new Date(),
+        });
+
+        await db.insert(auditLogsTable).values({
+          identityId,
+          action: "import_forms",
+          category: "data",
+          details: `استيراد من Forms: ${file.name} - ${jsonData.length} استجابة`,
+          severity: "info",
+        });
+      }
+
+      res.status(201).json({
+        status: "imported",
+        batch: {
+          id: batch.id,
+          filename: batch.filename,
+          status: batch.status,
+          totalRows: batch.totalRows,
+          columns,
+          sampleData,
+        },
+      });
+      return;
+    }
+
+    res.json({
+      status: "multiple_files",
+      message: `تم العثور على ${formsExcelFiles.length} ملف Excel مرتبط بـ Forms. اختر الملف المطلوب:`,
+      files: formsExcelFiles,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post("/graph/import-forms-file", async (req, res): Promise<void> => {
+  const accessToken = getAccessToken(req);
+  const identityId = getIdentityId(req);
+  if (!accessToken) {
+    res.status(401).json({ error: "Not authenticated" });
+    return;
+  }
+
+  const { fileId, fileName, formName, webUrl, formsUrl } = req.body;
+  if (!fileId) {
+    res.status(400).json({ error: "Missing fileId" });
+    return;
+  }
+
+  try {
+    const contentUrl = `https://graph.microsoft.com/v1.0/me/drive/items/${fileId}/content`;
+    const contentRes = await fetch(contentUrl, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+
+    if (!contentRes.ok) {
+      throw new Error(`فشل تحميل الملف: ${contentRes.status}`);
+    }
+
+    const buffer = Buffer.from(await contentRes.arrayBuffer());
+    const XLSX = await import("xlsx");
+    const workbook = XLSX.read(buffer, { type: "buffer", cellDates: true });
+    const sheetName = workbook.SheetNames[0];
+    if (!sheetName) {
+      res.status(400).json({ error: "الملف لا يحتوي على أي ورقة عمل" });
+      return;
+    }
+
+    const sheet = workbook.Sheets[sheetName];
+    const jsonData = XLSX.utils.sheet_to_json(sheet, { defval: "" }) as Record<string, unknown>[];
+
+    if (jsonData.length === 0) {
+      res.status(400).json({ error: "الملف لا يحتوي على بيانات" });
+      return;
+    }
+
+    const columns = Object.keys(jsonData[0] || {});
+    const sampleData = jsonData.slice(0, 5);
+
+    const [batch] = await db
+      .insert(importBatchesTable)
+      .values({
+        filename: fileName || "Forms Workbook",
+        status: "parsed",
+        totalRows: jsonData.length,
+        columns: columns as unknown as Record<string, unknown>,
+        sampleData: sampleData as unknown as Record<string, unknown>,
+        rawData: jsonData as unknown as Record<string, unknown>,
+      })
+      .returning();
+
+    if (identityId) {
+      await db.insert(connectedSourcesTable).values({
+        identityId,
+        sourceType: "forms_link",
+        name: formName || fileName || "Forms Workbook",
+        itemId: fileId,
+        webUrl: webUrl || formsUrl || null,
+        syncStatus: "imported",
+        lastSyncAt: new Date(),
+      });
+
+      await db.insert(auditLogsTable).values({
+        identityId,
+        action: "import_forms",
+        category: "data",
+        details: `استيراد من Forms: ${fileName || "workbook"} - ${jsonData.length} استجابة`,
+        severity: "info",
+      });
+    }
+
+    res.status(201).json({
+      status: "imported",
+      batch: {
+        id: batch.id,
+        filename: batch.filename,
+        status: batch.status,
+        totalRows: batch.totalRows,
+        columns,
+        sampleData,
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 router.get("/graph/groups", async (req, res): Promise<void> => {
   const accessToken = getAccessToken(req);
   if (!accessToken) {
