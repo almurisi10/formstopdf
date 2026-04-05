@@ -93,9 +93,9 @@ const accessPaths = [
     id: "link",
     icon: Link2,
     title: "رابط النموذج",
-    subtitle: "التحقق من الرابط",
-    description: "لصق رابط Forms للتحقق وتوجيهك للمسار المناسب",
-    recommended: false,
+    subtitle: "استيراد مباشر",
+    description: "الصق رابط Microsoft Forms لاستيراد الاستجابات مباشرة وتحليلها",
+    recommended: true,
   },
 ];
 
@@ -216,6 +216,7 @@ export default function DataSources() {
   };
 
   const [formsFiles, setFormsFiles] = useState<any[]>([]);
+  const [formsList, setFormsList] = useState<any[]>([]);
   const [formsImporting, setFormsImporting] = useState(false);
 
   const validateLink = async () => {
@@ -230,9 +231,10 @@ export default function DataSources() {
         valid: true,
         loading: true,
         message: "تم التعرف على رابط Microsoft Forms",
-        recommendation: "جاري البحث عن ملف الاستجابات في OneDrive...",
+        recommendation: "جاري الاتصال بـ Microsoft Forms والبحث عن الاستجابات...",
       });
       setFormsFiles([]);
+      setFormsList([]);
 
       try {
         const res = await fetch(`${apiBase}/graph/import-forms-link`, {
@@ -244,8 +246,24 @@ export default function DataSources() {
         const data = await res.json();
 
         if (data.status === "imported") {
-          toast({ title: "تم الاستيراد", description: `تم استيراد ${data.batch.totalRows} استجابة بنجاح` });
+          const methodLabel = data.method === "direct_api" ? "مباشرة من Forms" : "من ملف Excel";
+          toast({
+            title: "تم الاستيراد بنجاح",
+            description: `تم استيراد ${data.batch.totalRows} استجابة ${methodLabel}${data.questionsCount ? ` (${data.questionsCount} سؤال)` : ""}`,
+          });
           navigate("/import");
+          return;
+        }
+
+        if (data.status === "select_form") {
+          setFormsList(data.forms);
+          setLinkValidation({
+            type: "forms",
+            valid: true,
+            loading: false,
+            message: "تم العثور على نماذجك",
+            recommendation: data.message,
+          });
           return;
         }
 
@@ -255,7 +273,7 @@ export default function DataSources() {
             type: "forms",
             valid: true,
             loading: false,
-            message: "تم العثور على ملفات Forms",
+            message: "تم العثور على ملفات الاستجابات",
             recommendation: data.message,
           });
           return;
@@ -266,7 +284,7 @@ export default function DataSources() {
             type: "forms",
             valid: true,
             loading: false,
-            message: "لم يتم العثور على ملفات",
+            message: "لم يتم العثور على استجابات",
             recommendation: data.suggestion || data.message,
             alternatives: ["onedrive", "upload"],
           });
@@ -318,6 +336,34 @@ export default function DataSources() {
         alternatives: ["upload"],
       });
     }
+  };
+
+  const importFormsById = async (form: any) => {
+    setFormsImporting(true);
+    try {
+      const res = await fetch(`${apiBase}/graph/import-forms-by-id`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({
+          formId: form.id,
+          formTitle: form.title,
+          formsUrl: formLink,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data.status === "imported") {
+        toast({ title: "تم الاستيراد", description: `تم استيراد ${data.batch.totalRows} استجابة مباشرة من "${form.title}"` });
+        navigate("/import");
+      } else if (data.status === "no_responses") {
+        toast({ title: "لا توجد استجابات", description: data.message, variant: "destructive" });
+      } else {
+        toast({ title: "خطأ", description: data.error || "فشل الاستيراد", variant: "destructive" });
+      }
+    } catch {
+      toast({ title: "خطأ", description: "فشل استيراد الاستجابات", variant: "destructive" });
+    }
+    setFormsImporting(false);
   };
 
   const importFormsFile = async (file: any) => {
@@ -437,8 +483,41 @@ export default function DataSources() {
                   </div>
                   <p className="text-sm text-muted-foreground mb-3">{linkValidation.recommendation}</p>
 
+                  {formsList.length > 0 && (
+                    <div className="space-y-2 mb-3">
+                      <p className="text-xs font-semibold text-primary mb-1">نماذجك في Microsoft Forms:</p>
+                      {formsList.map((form: any) => (
+                        <div
+                          key={form.id}
+                          className="flex items-center justify-between p-3 bg-white rounded-lg border cursor-pointer hover:border-primary/40 transition-colors"
+                          onClick={() => !formsImporting && importFormsById(form)}
+                        >
+                          <div className="flex items-center gap-3">
+                            <div className="p-2 rounded-lg bg-primary/10">
+                              <Link2 className="w-5 h-5 text-primary" />
+                            </div>
+                            <div>
+                              <p className="font-medium text-sm">{form.title}</p>
+                              <p className="text-xs text-muted-foreground">
+                                {form.description && `${form.description.slice(0, 60)} • `}
+                                {form.responseCount !== undefined && `${form.responseCount} استجابة • `}
+                                {form.lastModifiedDateTime && new Date(form.lastModifiedDateTime).toLocaleDateString("ar-SA")}
+                              </p>
+                            </div>
+                          </div>
+                          {formsImporting ? (
+                            <Loader2 className="w-4 h-4 animate-spin text-primary" />
+                          ) : (
+                            <Badge className="bg-primary/10 text-primary hover:bg-primary/20">استيراد مباشر</Badge>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
                   {formsFiles.length > 0 && (
                     <div className="space-y-2 mb-3">
+                      <p className="text-xs font-semibold text-emerald-700 mb-1">ملفات Excel من Forms:</p>
                       {formsFiles.map((file: any) => (
                         <div
                           key={file.id}
@@ -460,7 +539,7 @@ export default function DataSources() {
                           {formsImporting ? (
                             <Loader2 className="w-4 h-4 animate-spin text-primary" />
                           ) : (
-                            <Badge variant="outline" className="text-emerald-600 border-emerald-200">استيراد</Badge>
+                            <Badge variant="outline" className="text-emerald-600 border-emerald-200">استيراد Excel</Badge>
                           )}
                         </div>
                       ))}
