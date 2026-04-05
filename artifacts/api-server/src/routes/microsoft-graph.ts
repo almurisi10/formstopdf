@@ -211,6 +211,51 @@ router.post("/graph/import-workbook", async (req, res): Promise<void> => {
   }
 });
 
+function extractFormIdFromUrl(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    return parsed.searchParams.get("id") || null;
+  } catch {
+    const match = url.match(/[?&]id=([^&]+)/);
+    return match ? match[1] : null;
+  }
+}
+
+async function graphFetchBeta(accessToken: string, url: string) {
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`Graph API error ${res.status}: ${text}`);
+  }
+  return res.json();
+}
+
+router.get("/graph/forms", async (req, res): Promise<void> => {
+  const accessToken = getAccessToken(req);
+  if (!accessToken) {
+    res.status(401).json({ error: "Not authenticated" });
+    return;
+  }
+
+  try {
+    const data = await graphFetchBeta(accessToken, "https://graph.microsoft.com/beta/me/forms");
+    const forms = (data.value || []).map((f: any) => ({
+      id: f.id,
+      title: f.title || f.displayName || "بدون عنوان",
+      description: f.description || "",
+      status: f.status,
+      createdDateTime: f.createdDateTime,
+      lastModifiedDateTime: f.lastModifiedDateTime,
+      webUrl: f.webUrl || f.respondUrl,
+    }));
+    res.json({ forms });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message, hint: "تأكد من إضافة صلاحية Forms.Read في Azure Portal" });
+  }
+});
+
 router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
   const accessToken = getAccessToken(req);
   const identityId = getIdentityId(req);
@@ -225,9 +270,144 @@ router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
     return;
   }
 
-  try {
-    let formsExcelFiles: any[] = [];
+  const urlFormId = extractFormIdFromUrl(formsUrl);
 
+  try {
+    let allForms: any[] = [];
+    try {
+      const formsData = await graphFetchBeta(accessToken, "https://graph.microsoft.com/beta/me/forms");
+      allForms = formsData.value || [];
+    } catch (_e) {}
+
+    let matchedForm: any = null;
+
+    if (urlFormId && allForms.length > 0) {
+      matchedForm = allForms.find((f: any) => {
+        if (f.id === urlFormId) return true;
+        const respondUrl = f.respondUrl || f.webUrl || "";
+        if (respondUrl.includes(urlFormId)) return true;
+        return false;
+      });
+    }
+
+    if (!matchedForm && allForms.length > 0) {
+      if (allForms.length === 1) {
+        matchedForm = allForms[0];
+      } else {
+        res.json({
+          status: "select_form",
+          message: `تم العثور على ${allForms.length} نموذج. اختر النموذج المطلوب:`,
+          forms: allForms.map((f: any) => ({
+            id: f.id,
+            title: f.title || f.displayName || "بدون عنوان",
+            description: f.description || "",
+            createdDateTime: f.createdDateTime,
+            lastModifiedDateTime: f.lastModifiedDateTime,
+            responseCount: f.responseCount,
+          })),
+        });
+        return;
+      }
+    }
+
+    if (matchedForm) {
+      let questions: any[] = [];
+      try {
+        const qData = await graphFetchBeta(accessToken, `https://graph.microsoft.com/beta/me/forms/${matchedForm.id}/questions`);
+        questions = qData.value || [];
+      } catch (_e) {}
+
+      let responses: any[] = [];
+      try {
+        const rData = await graphFetchBeta(accessToken, `https://graph.microsoft.com/beta/me/forms/${matchedForm.id}/responses`);
+        responses = rData.value || [];
+      } catch (_e) {}
+
+      if (responses.length > 0) {
+        const questionMap: Record<string, string> = {};
+        questions.forEach((q: any) => {
+          questionMap[q.id] = q.displayName || q.text?.content || `سؤال ${q.order || q.id}`;
+        });
+
+        const jsonData = responses.map((r: any) => {
+          const row: Record<string, unknown> = {};
+          row["معرف الاستجابة"] = r.id;
+          row["تاريخ الإرسال"] = r.submittedDateTime || r.createdDateTime || "";
+          row["المستجيب"] = r.respondent?.displayName || r.respondent?.email || "مجهول";
+
+          const answers = r.answers || [];
+          answers.forEach((a: any) => {
+            const qName = questionMap[a.questionId] || a.questionId;
+            if (a.value) {
+              row[qName] = a.value;
+            } else if (a.choiceValues && a.choiceValues.length > 0) {
+              row[qName] = a.choiceValues.join("، ");
+            } else if (a.dateValue) {
+              row[qName] = a.dateValue;
+            } else if (a.numberValue !== undefined && a.numberValue !== null) {
+              row[qName] = a.numberValue;
+            } else {
+              row[qName] = "";
+            }
+          });
+          return row;
+        });
+
+        const columns = Object.keys(jsonData[0] || {});
+        const sampleData = jsonData.slice(0, 5);
+        const formTitle = matchedForm.title || matchedForm.displayName || "نموذج Forms";
+
+        const [batch] = await db
+          .insert(importBatchesTable)
+          .values({
+            filename: `${formTitle} - استجابات مباشرة`,
+            status: "parsed",
+            totalRows: jsonData.length,
+            columns: columns as unknown as Record<string, unknown>,
+            sampleData: sampleData as unknown as Record<string, unknown>,
+            rawData: jsonData as unknown as Record<string, unknown>,
+          })
+          .returning();
+
+        if (identityId) {
+          await db.insert(connectedSourcesTable).values({
+            identityId,
+            sourceType: "forms_direct",
+            name: formTitle,
+            itemId: matchedForm.id,
+            webUrl: formsUrl,
+            syncStatus: "imported",
+            lastSyncAt: new Date(),
+          });
+
+          await db.insert(auditLogsTable).values({
+            identityId,
+            action: "import_forms_direct",
+            category: "data",
+            details: `استيراد مباشر من Forms: ${formTitle} - ${jsonData.length} استجابة - ${questions.length} سؤال`,
+            severity: "info",
+          });
+        }
+
+        res.status(201).json({
+          status: "imported",
+          method: "direct_api",
+          formTitle,
+          questionsCount: questions.length,
+          batch: {
+            id: batch.id,
+            filename: batch.filename,
+            status: batch.status,
+            totalRows: batch.totalRows,
+            columns,
+            sampleData,
+          },
+        });
+        return;
+      }
+    }
+
+    let formsExcelFiles: any[] = [];
     const formsFolderPaths = [
       "Microsoft Forms",
       "المستندات/Microsoft Forms",
@@ -256,6 +436,7 @@ router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
                   lastModified: f.lastModifiedDateTime,
                   webUrl: f.webUrl,
                   parentFolder: item.name,
+                  source: "onedrive",
                 }))
               );
             } catch (_e) {}
@@ -268,6 +449,7 @@ router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
               lastModified: item.lastModifiedDateTime,
               webUrl: item.webUrl,
               parentFolder: folderPath,
+              source: "onedrive",
             });
           }
         }
@@ -291,19 +473,10 @@ router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
             lastModified: f.lastModifiedDateTime,
             webUrl: f.webUrl,
             parentFolder: f.parentReference?.path || "",
+            source: "onedrive",
           }))
         );
       } catch (_e) {}
-    }
-
-    if (formsExcelFiles.length === 0) {
-      res.json({
-        status: "no_files",
-        message: "لم يتم العثور على ملفات Excel مرتبطة بـ Microsoft Forms في OneDrive الخاص بك",
-        suggestion: "تأكد من فتح نموذج Forms والضغط على 'فتح في Excel' من علامة الاستجابات أولاً",
-        files: [],
-      });
-      return;
     }
 
     if (formsExcelFiles.length === 1) {
@@ -313,80 +486,156 @@ router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
         headers: { Authorization: `Bearer ${accessToken}` },
       });
 
-      if (!contentRes.ok) {
-        throw new Error(`فشل تحميل الملف: ${contentRes.status}`);
-      }
+      if (!contentRes.ok) throw new Error(`فشل تحميل الملف: ${contentRes.status}`);
 
       const buffer = Buffer.from(await contentRes.arrayBuffer());
       const XLSX = await import("xlsx");
       const workbook = XLSX.read(buffer, { type: "buffer", cellDates: true });
       const sheetName = workbook.SheetNames[0];
-      if (!sheetName) {
-        res.status(400).json({ error: "الملف لا يحتوي على أي ورقة عمل" });
-        return;
-      }
-
+      if (!sheetName) { res.status(400).json({ error: "الملف لا يحتوي على أي ورقة عمل" }); return; }
       const sheet = workbook.Sheets[sheetName];
       const jsonData = XLSX.utils.sheet_to_json(sheet, { defval: "" }) as Record<string, unknown>[];
-
-      if (jsonData.length === 0) {
-        res.status(400).json({ error: "الملف لا يحتوي على بيانات" });
-        return;
-      }
+      if (jsonData.length === 0) { res.status(400).json({ error: "الملف لا يحتوي على بيانات" }); return; }
 
       const columns = Object.keys(jsonData[0] || {});
       const sampleData = jsonData.slice(0, 5);
 
-      const [batch] = await db
-        .insert(importBatchesTable)
-        .values({
-          filename: file.name,
-          status: "parsed",
-          totalRows: jsonData.length,
-          columns: columns as unknown as Record<string, unknown>,
-          sampleData: sampleData as unknown as Record<string, unknown>,
-          rawData: jsonData as unknown as Record<string, unknown>,
-        })
-        .returning();
+      const [batch] = await db.insert(importBatchesTable).values({
+        filename: file.name,
+        status: "parsed",
+        totalRows: jsonData.length,
+        columns: columns as unknown as Record<string, unknown>,
+        sampleData: sampleData as unknown as Record<string, unknown>,
+        rawData: jsonData as unknown as Record<string, unknown>,
+      }).returning();
 
       if (identityId) {
         await db.insert(connectedSourcesTable).values({
-          identityId,
-          sourceType: "forms_link",
-          name: file.formName || file.name,
-          itemId: file.id,
-          webUrl: file.webUrl || formsUrl,
-          syncStatus: "imported",
-          lastSyncAt: new Date(),
+          identityId, sourceType: "forms_excel", name: file.formName || file.name,
+          itemId: file.id, webUrl: file.webUrl || formsUrl, syncStatus: "imported", lastSyncAt: new Date(),
         });
-
         await db.insert(auditLogsTable).values({
-          identityId,
-          action: "import_forms",
-          category: "data",
-          details: `استيراد من Forms: ${file.name} - ${jsonData.length} استجابة`,
-          severity: "info",
+          identityId, action: "import_forms_excel", category: "data",
+          details: `استيراد Excel من Forms: ${file.name} - ${jsonData.length} سجل`, severity: "info",
         });
       }
 
       res.status(201).json({
         status: "imported",
-        batch: {
-          id: batch.id,
-          filename: batch.filename,
-          status: batch.status,
-          totalRows: batch.totalRows,
-          columns,
-          sampleData,
-        },
+        method: "excel_file",
+        batch: { id: batch.id, filename: batch.filename, status: batch.status, totalRows: batch.totalRows, columns, sampleData },
+      });
+      return;
+    }
+
+    if (formsExcelFiles.length > 1) {
+      res.json({
+        status: "multiple_files",
+        message: `تم العثور على ${formsExcelFiles.length} ملف Excel مرتبط بـ Forms. اختر الملف المطلوب:`,
+        files: formsExcelFiles,
       });
       return;
     }
 
     res.json({
-      status: "multiple_files",
-      message: `تم العثور على ${formsExcelFiles.length} ملف Excel مرتبط بـ Forms. اختر الملف المطلوب:`,
-      files: formsExcelFiles,
+      status: "no_files",
+      message: "لم يتم العثور على استجابات",
+      suggestion: "تأكد أنك منشئ النموذج وأن هناك استجابات محفوظة. جرّب فتح النموذج في Forms ثم اضغط 'فتح في Excel' أولاً.",
+      files: [],
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post("/graph/import-forms-by-id", async (req, res): Promise<void> => {
+  const accessToken = getAccessToken(req);
+  const identityId = getIdentityId(req);
+  if (!accessToken) {
+    res.status(401).json({ error: "Not authenticated" });
+    return;
+  }
+
+  const { formId, formTitle, formsUrl } = req.body;
+  if (!formId) {
+    res.status(400).json({ error: "Missing formId" });
+    return;
+  }
+
+  try {
+    let questions: any[] = [];
+    try {
+      const qData = await graphFetchBeta(accessToken, `https://graph.microsoft.com/beta/me/forms/${formId}/questions`);
+      questions = qData.value || [];
+    } catch (_e) {}
+
+    const rData = await graphFetchBeta(accessToken, `https://graph.microsoft.com/beta/me/forms/${formId}/responses`);
+    const responses = rData.value || [];
+
+    if (responses.length === 0) {
+      res.json({ status: "no_responses", message: "لا توجد استجابات في هذا النموذج بعد" });
+      return;
+    }
+
+    const questionMap: Record<string, string> = {};
+    questions.forEach((q: any) => {
+      questionMap[q.id] = q.displayName || q.text?.content || `سؤال ${q.order || q.id}`;
+    });
+
+    const jsonData = responses.map((r: any) => {
+      const row: Record<string, unknown> = {};
+      row["معرف الاستجابة"] = r.id;
+      row["تاريخ الإرسال"] = r.submittedDateTime || r.createdDateTime || "";
+      row["المستجيب"] = r.respondent?.displayName || r.respondent?.email || "مجهول";
+
+      const answers = r.answers || [];
+      answers.forEach((a: any) => {
+        const qName = questionMap[a.questionId] || a.questionId;
+        if (a.value) {
+          row[qName] = a.value;
+        } else if (a.choiceValues && a.choiceValues.length > 0) {
+          row[qName] = a.choiceValues.join("، ");
+        } else if (a.dateValue) {
+          row[qName] = a.dateValue;
+        } else if (a.numberValue !== undefined && a.numberValue !== null) {
+          row[qName] = a.numberValue;
+        } else {
+          row[qName] = "";
+        }
+      });
+      return row;
+    });
+
+    const columns = Object.keys(jsonData[0] || {});
+    const sampleData = jsonData.slice(0, 5);
+    const title = formTitle || "نموذج Forms";
+
+    const [batch] = await db.insert(importBatchesTable).values({
+      filename: `${title} - استجابات مباشرة`,
+      status: "parsed",
+      totalRows: jsonData.length,
+      columns: columns as unknown as Record<string, unknown>,
+      sampleData: sampleData as unknown as Record<string, unknown>,
+      rawData: jsonData as unknown as Record<string, unknown>,
+    }).returning();
+
+    if (identityId) {
+      await db.insert(connectedSourcesTable).values({
+        identityId, sourceType: "forms_direct", name: title,
+        itemId: formId, webUrl: formsUrl || null, syncStatus: "imported", lastSyncAt: new Date(),
+      });
+      await db.insert(auditLogsTable).values({
+        identityId, action: "import_forms_direct", category: "data",
+        details: `استيراد مباشر: ${title} - ${jsonData.length} استجابة`, severity: "info",
+      });
+    }
+
+    res.status(201).json({
+      status: "imported",
+      method: "direct_api",
+      formTitle: title,
+      questionsCount: questions.length,
+      batch: { id: batch.id, filename: batch.filename, status: batch.status, totalRows: batch.totalRows, columns, sampleData },
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -412,73 +661,44 @@ router.post("/graph/import-forms-file", async (req, res): Promise<void> => {
     const contentRes = await fetch(contentUrl, {
       headers: { Authorization: `Bearer ${accessToken}` },
     });
-
-    if (!contentRes.ok) {
-      throw new Error(`فشل تحميل الملف: ${contentRes.status}`);
-    }
+    if (!contentRes.ok) throw new Error(`فشل تحميل الملف: ${contentRes.status}`);
 
     const buffer = Buffer.from(await contentRes.arrayBuffer());
     const XLSX = await import("xlsx");
     const workbook = XLSX.read(buffer, { type: "buffer", cellDates: true });
     const sheetName = workbook.SheetNames[0];
-    if (!sheetName) {
-      res.status(400).json({ error: "الملف لا يحتوي على أي ورقة عمل" });
-      return;
-    }
-
+    if (!sheetName) { res.status(400).json({ error: "الملف لا يحتوي على أي ورقة عمل" }); return; }
     const sheet = workbook.Sheets[sheetName];
     const jsonData = XLSX.utils.sheet_to_json(sheet, { defval: "" }) as Record<string, unknown>[];
-
-    if (jsonData.length === 0) {
-      res.status(400).json({ error: "الملف لا يحتوي على بيانات" });
-      return;
-    }
+    if (jsonData.length === 0) { res.status(400).json({ error: "الملف لا يحتوي على بيانات" }); return; }
 
     const columns = Object.keys(jsonData[0] || {});
     const sampleData = jsonData.slice(0, 5);
 
-    const [batch] = await db
-      .insert(importBatchesTable)
-      .values({
-        filename: fileName || "Forms Workbook",
-        status: "parsed",
-        totalRows: jsonData.length,
-        columns: columns as unknown as Record<string, unknown>,
-        sampleData: sampleData as unknown as Record<string, unknown>,
-        rawData: jsonData as unknown as Record<string, unknown>,
-      })
-      .returning();
+    const [batch] = await db.insert(importBatchesTable).values({
+      filename: fileName || "Forms Workbook",
+      status: "parsed",
+      totalRows: jsonData.length,
+      columns: columns as unknown as Record<string, unknown>,
+      sampleData: sampleData as unknown as Record<string, unknown>,
+      rawData: jsonData as unknown as Record<string, unknown>,
+    }).returning();
 
     if (identityId) {
       await db.insert(connectedSourcesTable).values({
-        identityId,
-        sourceType: "forms_link",
-        name: formName || fileName || "Forms Workbook",
-        itemId: fileId,
-        webUrl: webUrl || formsUrl || null,
-        syncStatus: "imported",
-        lastSyncAt: new Date(),
+        identityId, sourceType: "forms_excel", name: formName || fileName || "Forms Workbook",
+        itemId: fileId, webUrl: webUrl || formsUrl || null, syncStatus: "imported", lastSyncAt: new Date(),
       });
-
       await db.insert(auditLogsTable).values({
-        identityId,
-        action: "import_forms",
-        category: "data",
-        details: `استيراد من Forms: ${fileName || "workbook"} - ${jsonData.length} استجابة`,
-        severity: "info",
+        identityId, action: "import_forms_excel", category: "data",
+        details: `استيراد Excel: ${fileName || "workbook"} - ${jsonData.length} سجل`, severity: "info",
       });
     }
 
     res.status(201).json({
       status: "imported",
-      batch: {
-        id: batch.id,
-        filename: batch.filename,
-        status: batch.status,
-        totalRows: batch.totalRows,
-        columns,
-        sampleData,
-      },
+      method: "excel_file",
+      batch: { id: batch.id, filename: batch.filename, status: batch.status, totalRows: batch.totalRows, columns, sampleData },
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
