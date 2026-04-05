@@ -221,15 +221,156 @@ function extractFormIdFromUrl(url: string): string | null {
   }
 }
 
-async function graphFetchBeta(accessToken: string, url: string) {
+async function acquireFormsToken(graphAccessToken: string): Promise<string | null> {
+  const clientId = process.env.AZURE_CLIENT_ID;
+  const clientSecret = process.env.AZURE_CLIENT_SECRET;
+  const tenantId = process.env.AZURE_TENANT_ID || "common";
+  if (!clientId || !clientSecret) return null;
+
+  try {
+    const tokenUrl = `https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`;
+    const body = new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+      client_id: clientId,
+      client_secret: clientSecret,
+      assertion: graphAccessToken,
+      scope: "https://forms.office.com/.default",
+      requested_token_use: "on_behalf_of",
+    });
+
+    const res = await fetch(tokenUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: body.toString(),
+    });
+
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data.access_token || null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchFormsApi(token: string, url: string) {
   const res = await fetch(url, {
-    headers: { Authorization: `Bearer ${accessToken}` },
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
   });
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(`Graph API error ${res.status}: ${text}`);
+    throw new Error(`Forms API ${res.status}: ${text}`);
   }
   return res.json();
+}
+
+async function getUserIdFromGraph(accessToken: string): Promise<string | null> {
+  try {
+    const res = await fetch("https://graph.microsoft.com/v1.0/me?$select=id", {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data.id || null;
+  } catch {
+    return null;
+  }
+}
+
+function convertFormsResponsesToRows(questions: any[], responses: any[]): Record<string, unknown>[] {
+  const questionMap: Record<string, string> = {};
+  questions.forEach((q: any) => {
+    const qId = q.id || q.questionId;
+    questionMap[qId] = q.title || q.displayName || q.text?.content || `سؤال ${q.order || qId}`;
+  });
+
+  return responses.map((r: any) => {
+    const row: Record<string, unknown> = {};
+    row["معرف الاستجابة"] = r.id || r.responseId || "";
+    row["تاريخ الإرسال"] = r.submitDate || r.submittedDateTime || r.createdDateTime || "";
+    row["المستجيب"] = r.responder || r.respondent?.displayName || r.respondent?.email || "مجهول";
+
+    const answers = r.answers || [];
+    answers.forEach((a: any) => {
+      const qId = a.questionId;
+      const qName = questionMap[qId] || qId;
+      if (a.value !== undefined && a.value !== null) {
+        row[qName] = a.value;
+      } else if (a.answer !== undefined && a.answer !== null) {
+        row[qName] = a.answer;
+      } else if (a.choiceValues && a.choiceValues.length > 0) {
+        row[qName] = a.choiceValues.join("، ");
+      } else if (a.dateValue) {
+        row[qName] = a.dateValue;
+      } else if (a.numberValue !== undefined && a.numberValue !== null) {
+        row[qName] = a.numberValue;
+      } else {
+        row[qName] = "";
+      }
+    });
+    return row;
+  });
+}
+
+async function importResponsesAndSave(
+  jsonData: Record<string, unknown>[],
+  formTitle: string,
+  questionsCount: number,
+  formsUrl: string,
+  formId: string,
+  identityId: number | null,
+) {
+  const columns = Object.keys(jsonData[0] || {});
+  const sampleData = jsonData.slice(0, 5);
+
+  const [batch] = await db
+    .insert(importBatchesTable)
+    .values({
+      filename: `${formTitle} - استجابات مباشرة`,
+      status: "parsed",
+      totalRows: jsonData.length,
+      columns: columns as unknown as Record<string, unknown>,
+      sampleData: sampleData as unknown as Record<string, unknown>,
+      rawData: jsonData as unknown as Record<string, unknown>,
+    })
+    .returning();
+
+  if (identityId) {
+    await db.insert(connectedSourcesTable).values({
+      identityId,
+      sourceType: "forms_direct",
+      name: formTitle,
+      itemId: formId,
+      webUrl: formsUrl,
+      syncStatus: "imported",
+      lastSyncAt: new Date(),
+    });
+
+    await db.insert(auditLogsTable).values({
+      identityId,
+      action: "import_forms_direct",
+      category: "data",
+      details: `استيراد مباشر من Forms: ${formTitle} - ${jsonData.length} استجابة - ${questionsCount} سؤال`,
+      severity: "info",
+    });
+  }
+
+  return {
+    status: "imported" as const,
+    method: "direct_api",
+    formTitle,
+    questionsCount,
+    batch: {
+      id: batch.id,
+      filename: batch.filename,
+      status: batch.status,
+      totalRows: batch.totalRows,
+      columns,
+      sampleData,
+    },
+  };
 }
 
 router.get("/graph/forms", async (req, res): Promise<void> => {
@@ -239,21 +380,47 @@ router.get("/graph/forms", async (req, res): Promise<void> => {
     return;
   }
 
+  const tenantId = process.env.AZURE_TENANT_ID || "common";
+  const userId = await getUserIdFromGraph(accessToken);
+  const errors: string[] = [];
+
+  const formsToken = await acquireFormsToken(accessToken);
+  if (formsToken && userId) {
+    try {
+      const data = await fetchFormsApi(formsToken, `https://forms.office.com/formapi/api/${tenantId}/users/${userId}/forms`);
+      const forms = (data.value || data || []).map((f: any) => ({
+        id: f.id,
+        title: f.title || f.displayName || "بدون عنوان",
+        description: f.description || "",
+        createdDateTime: f.createdDateTime,
+        responseCount: f.responseCount,
+      }));
+      res.json({ forms, method: "forms_api" });
+      return;
+    } catch (e: any) {
+      errors.push(`Forms API: ${e.message}`);
+    }
+  }
+
   try {
-    const data = await graphFetchBeta(accessToken, "https://graph.microsoft.com/beta/me/forms");
+    const data = await graphFetch(accessToken, "https://graph.microsoft.com/beta/me/forms");
     const forms = (data.value || []).map((f: any) => ({
       id: f.id,
       title: f.title || f.displayName || "بدون عنوان",
       description: f.description || "",
-      status: f.status,
       createdDateTime: f.createdDateTime,
-      lastModifiedDateTime: f.lastModifiedDateTime,
-      webUrl: f.webUrl || f.respondUrl,
     }));
-    res.json({ forms });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message, hint: "تأكد من إضافة صلاحية Forms.Read في Azure Portal" });
+    res.json({ forms, method: "graph_beta" });
+    return;
+  } catch (e: any) {
+    errors.push(`Graph Beta: ${e.message}`);
   }
+
+  res.status(500).json({
+    error: "لم يتمكن النظام من الوصول لنماذج Forms",
+    details: errors,
+    hint: "تأكد من إضافة صلاحية Forms في Azure Portal: API permissions → Add → Microsoft Forms → Delegated → user_impersonation",
+  });
 });
 
 router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
@@ -271,16 +438,84 @@ router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
   }
 
   const urlFormId = extractFormIdFromUrl(formsUrl);
+  const tenantId = process.env.AZURE_TENANT_ID || "common";
+  const userId = await getUserIdFromGraph(accessToken);
+  const errors: string[] = [];
 
   try {
-    let directApiSuccess = false;
+    const formsToken = await acquireFormsToken(accessToken);
+
+    if (formsToken && userId) {
+      try {
+        const formsListUrl = `https://forms.office.com/formapi/api/${tenantId}/users/${userId}/forms`;
+        const formsData = await fetchFormsApi(formsToken, formsListUrl);
+        const allForms = formsData.value || formsData || [];
+
+        let matchedForm: any = null;
+
+        if (urlFormId && allForms.length > 0) {
+          matchedForm = allForms.find((f: any) => {
+            if (f.id === urlFormId) return true;
+            const respondUrl = f.respondUrl || f.webUrl || f.softDeleted !== undefined ? f.id : "";
+            if (String(respondUrl).includes(urlFormId)) return true;
+            return false;
+          });
+        }
+
+        if (!matchedForm && allForms.length === 1) {
+          matchedForm = allForms[0];
+        }
+
+        if (!matchedForm && allForms.length > 1) {
+          res.json({
+            status: "select_form",
+            message: `تم العثور على ${allForms.length} نموذج في حسابك. اختر النموذج المطلوب:`,
+            forms: allForms.map((f: any) => ({
+              id: f.id,
+              title: f.title || f.displayName || "بدون عنوان",
+              description: f.description || "",
+              createdDateTime: f.createdDateTime,
+              responseCount: f.responseCount,
+            })),
+          });
+          return;
+        }
+
+        if (matchedForm) {
+          let questions: any[] = [];
+          try {
+            const qUrl = `https://forms.office.com/formapi/api/${tenantId}/users/${userId}/forms('${matchedForm.id}')/questions`;
+            const qData = await fetchFormsApi(formsToken, qUrl);
+            questions = qData.value || qData || [];
+          } catch (_e) {}
+
+          let responses: any[] = [];
+          try {
+            const rUrl = `https://forms.office.com/formapi/api/${tenantId}/users/${userId}/forms('${matchedForm.id}')/responses`;
+            const rData = await fetchFormsApi(formsToken, rUrl);
+            responses = rData.value || rData || [];
+          } catch (_e) {}
+
+          if (responses.length > 0) {
+            const jsonData = convertFormsResponsesToRows(questions, responses);
+            const formTitle = matchedForm.title || matchedForm.displayName || "نموذج Forms";
+            const result = await importResponsesAndSave(jsonData, formTitle, questions.length, formsUrl, matchedForm.id, identityId);
+            res.status(201).json(result);
+            return;
+          }
+        }
+      } catch (e: any) {
+        errors.push(`Forms API: ${e.message}`);
+      }
+    } else {
+      errors.push(formsToken ? "لم يتم التعرف على المستخدم" : "لم يتم الحصول على رمز Forms");
+    }
 
     try {
-      const formsData = await graphFetchBeta(accessToken, "https://graph.microsoft.com/beta/me/forms");
-      const allForms = formsData.value || [];
+      const graphFormsData = await graphFetch(accessToken, "https://graph.microsoft.com/beta/me/forms");
+      const allForms = graphFormsData.value || [];
 
       let matchedForm: any = null;
-
       if (urlFormId && allForms.length > 0) {
         matchedForm = allForms.find((f: any) => {
           if (f.id === urlFormId) return true;
@@ -289,266 +524,55 @@ router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
           return false;
         });
       }
-
-      if (!matchedForm && allForms.length > 0) {
-        if (allForms.length === 1) {
-          matchedForm = allForms[0];
-        } else {
-          res.json({
-            status: "select_form",
-            message: `تم العثور على ${allForms.length} نموذج. اختر النموذج المطلوب:`,
-            forms: allForms.map((f: any) => ({
-              id: f.id,
-              title: f.title || f.displayName || "بدون عنوان",
-              description: f.description || "",
-              createdDateTime: f.createdDateTime,
-              lastModifiedDateTime: f.lastModifiedDateTime,
-              responseCount: f.responseCount,
-            })),
-          });
-          return;
-        }
+      if (!matchedForm && allForms.length === 1) matchedForm = allForms[0];
+      if (!matchedForm && allForms.length > 1) {
+        res.json({
+          status: "select_form",
+          message: `تم العثور على ${allForms.length} نموذج. اختر النموذج المطلوب:`,
+          forms: allForms.map((f: any) => ({
+            id: f.id,
+            title: f.title || f.displayName || "بدون عنوان",
+            description: f.description || "",
+            createdDateTime: f.createdDateTime,
+            responseCount: f.responseCount,
+          })),
+        });
+        return;
       }
 
       if (matchedForm) {
         let questions: any[] = [];
         try {
-          const qData = await graphFetchBeta(accessToken, `https://graph.microsoft.com/beta/me/forms/${matchedForm.id}/questions`);
+          const qData = await graphFetch(accessToken, `https://graph.microsoft.com/beta/me/forms/${matchedForm.id}/questions`);
           questions = qData.value || [];
         } catch (_e) {}
 
         let responses: any[] = [];
         try {
-          const rData = await graphFetchBeta(accessToken, `https://graph.microsoft.com/beta/me/forms/${matchedForm.id}/responses`);
+          const rData = await graphFetch(accessToken, `https://graph.microsoft.com/beta/me/forms/${matchedForm.id}/responses`);
           responses = rData.value || [];
         } catch (_e) {}
 
         if (responses.length > 0) {
-          const questionMap: Record<string, string> = {};
-          questions.forEach((q: any) => {
-            questionMap[q.id] = q.displayName || q.text?.content || `سؤال ${q.order || q.id}`;
-          });
-
-          const jsonData = responses.map((r: any) => {
-            const row: Record<string, unknown> = {};
-            row["معرف الاستجابة"] = r.id;
-            row["تاريخ الإرسال"] = r.submittedDateTime || r.createdDateTime || "";
-            row["المستجيب"] = r.respondent?.displayName || r.respondent?.email || "مجهول";
-
-            const answers = r.answers || [];
-            answers.forEach((a: any) => {
-              const qName = questionMap[a.questionId] || a.questionId;
-              if (a.value) {
-                row[qName] = a.value;
-              } else if (a.choiceValues && a.choiceValues.length > 0) {
-                row[qName] = a.choiceValues.join("، ");
-              } else if (a.dateValue) {
-                row[qName] = a.dateValue;
-              } else if (a.numberValue !== undefined && a.numberValue !== null) {
-                row[qName] = a.numberValue;
-              } else {
-                row[qName] = "";
-              }
-            });
-            return row;
-          });
-
-          const columns = Object.keys(jsonData[0] || {});
-          const sampleData = jsonData.slice(0, 5);
+          const jsonData = convertFormsResponsesToRows(questions, responses);
           const formTitle = matchedForm.title || matchedForm.displayName || "نموذج Forms";
-
-          const [batch] = await db
-            .insert(importBatchesTable)
-            .values({
-              filename: `${formTitle} - استجابات مباشرة`,
-              status: "parsed",
-              totalRows: jsonData.length,
-              columns: columns as unknown as Record<string, unknown>,
-              sampleData: sampleData as unknown as Record<string, unknown>,
-              rawData: jsonData as unknown as Record<string, unknown>,
-            })
-            .returning();
-
-          if (identityId) {
-            await db.insert(connectedSourcesTable).values({
-              identityId,
-              sourceType: "forms_direct",
-              name: formTitle,
-              itemId: matchedForm.id,
-              webUrl: formsUrl,
-              syncStatus: "imported",
-              lastSyncAt: new Date(),
-            });
-
-            await db.insert(auditLogsTable).values({
-              identityId,
-              action: "import_forms_direct",
-              category: "data",
-              details: `استيراد مباشر من Forms: ${formTitle} - ${jsonData.length} استجابة - ${questions.length} سؤال`,
-              severity: "info",
-            });
-          }
-
-          res.status(201).json({
-            status: "imported",
-            method: "direct_api",
-            formTitle,
-            questionsCount: questions.length,
-            batch: {
-              id: batch.id,
-              filename: batch.filename,
-              status: batch.status,
-              totalRows: batch.totalRows,
-              columns,
-              sampleData,
-            },
-          });
-          directApiSuccess = true;
+          const result = await importResponsesAndSave(jsonData, formTitle, questions.length, formsUrl, matchedForm.id, identityId);
+          res.status(201).json(result);
           return;
         }
       }
-    } catch (_betaErr) {}
-
-    if (directApiSuccess) return;
-
-    let formsExcelFiles: any[] = [];
-    const formsFolderPaths = [
-      "Microsoft Forms",
-      "المستندات/Microsoft Forms",
-      "Documents/Microsoft Forms",
-    ];
-
-    for (const folderPath of formsFolderPaths) {
-      try {
-        const folderUrl = `https://graph.microsoft.com/v1.0/me/drive/root:/${encodeURIComponent(folderPath)}:/children?$select=id,name,size,lastModifiedDateTime,webUrl,file,folder&$top=100`;
-        const folderData = await graphFetch(accessToken, folderUrl);
-        const items = folderData.value || [];
-        for (const item of items) {
-          if (item.folder) {
-            try {
-              const subUrl = `https://graph.microsoft.com/v1.0/me/drive/items/${item.id}/children?$select=id,name,size,lastModifiedDateTime,webUrl,file&$top=50`;
-              const subData = await graphFetch(accessToken, subUrl);
-              const excelFiles = (subData.value || []).filter((f: any) =>
-                f.name?.match(/\.(xlsx|xls)$/i)
-              );
-              formsExcelFiles.push(
-                ...excelFiles.map((f: any) => ({
-                  id: f.id,
-                  name: f.name,
-                  formName: item.name,
-                  size: f.size,
-                  lastModified: f.lastModifiedDateTime,
-                  webUrl: f.webUrl,
-                  parentFolder: item.name,
-                  source: "onedrive",
-                }))
-              );
-            } catch (_e) {}
-          } else if (item.name?.match(/\.(xlsx|xls)$/i)) {
-            formsExcelFiles.push({
-              id: item.id,
-              name: item.name,
-              formName: item.name.replace(/\.(xlsx|xls)$/i, ""),
-              size: item.size,
-              lastModified: item.lastModifiedDateTime,
-              webUrl: item.webUrl,
-              parentFolder: folderPath,
-              source: "onedrive",
-            });
-          }
-        }
-        if (formsExcelFiles.length > 0) break;
-      } catch (_e) {}
-    }
-
-    if (formsExcelFiles.length === 0) {
-      try {
-        const searchUrl = `https://graph.microsoft.com/v1.0/me/drive/root/search(q='Microsoft Forms')?$select=id,name,size,lastModifiedDateTime,webUrl,file,parentReference&$top=30`;
-        const searchData = await graphFetch(accessToken, searchUrl);
-        const excelResults = (searchData.value || []).filter(
-          (f: any) => f.name?.match(/\.(xlsx|xls)$/i) && f.file
-        );
-        formsExcelFiles.push(
-          ...excelResults.map((f: any) => ({
-            id: f.id,
-            name: f.name,
-            formName: f.name.replace(/\.(xlsx|xls)$/i, ""),
-            size: f.size,
-            lastModified: f.lastModifiedDateTime,
-            webUrl: f.webUrl,
-            parentFolder: f.parentReference?.path || "",
-            source: "onedrive",
-          }))
-        );
-      } catch (_e) {}
-    }
-
-    if (formsExcelFiles.length === 1) {
-      const file = formsExcelFiles[0];
-      const contentUrl = `https://graph.microsoft.com/v1.0/me/drive/items/${file.id}/content`;
-      const contentRes = await fetch(contentUrl, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-      });
-
-      if (!contentRes.ok) throw new Error(`فشل تحميل الملف: ${contentRes.status}`);
-
-      const buffer = Buffer.from(await contentRes.arrayBuffer());
-      const XLSX = await import("xlsx");
-      const workbook = XLSX.read(buffer, { type: "buffer", cellDates: true });
-      const sheetName = workbook.SheetNames[0];
-      if (!sheetName) { res.status(400).json({ error: "الملف لا يحتوي على أي ورقة عمل" }); return; }
-      const sheet = workbook.Sheets[sheetName];
-      const jsonData = XLSX.utils.sheet_to_json(sheet, { defval: "" }) as Record<string, unknown>[];
-      if (jsonData.length === 0) { res.status(400).json({ error: "الملف لا يحتوي على بيانات" }); return; }
-
-      const columns = Object.keys(jsonData[0] || {});
-      const sampleData = jsonData.slice(0, 5);
-
-      const [batch] = await db.insert(importBatchesTable).values({
-        filename: file.name,
-        status: "parsed",
-        totalRows: jsonData.length,
-        columns: columns as unknown as Record<string, unknown>,
-        sampleData: sampleData as unknown as Record<string, unknown>,
-        rawData: jsonData as unknown as Record<string, unknown>,
-      }).returning();
-
-      if (identityId) {
-        await db.insert(connectedSourcesTable).values({
-          identityId, sourceType: "forms_excel", name: file.formName || file.name,
-          itemId: file.id, webUrl: file.webUrl || formsUrl, syncStatus: "imported", lastSyncAt: new Date(),
-        });
-        await db.insert(auditLogsTable).values({
-          identityId, action: "import_forms_excel", category: "data",
-          details: `استيراد Excel من Forms: ${file.name} - ${jsonData.length} سجل`, severity: "info",
-        });
-      }
-
-      res.status(201).json({
-        status: "imported",
-        method: "excel_file",
-        batch: { id: batch.id, filename: batch.filename, status: batch.status, totalRows: batch.totalRows, columns, sampleData },
-      });
-      return;
-    }
-
-    if (formsExcelFiles.length > 1) {
-      res.json({
-        status: "multiple_files",
-        message: `تم العثور على ${formsExcelFiles.length} ملف Excel مرتبط بـ Forms. اختر الملف المطلوب:`,
-        files: formsExcelFiles,
-      });
-      return;
+    } catch (e: any) {
+      errors.push(`Graph Beta: ${e.message}`);
     }
 
     res.json({
-      status: "no_files",
+      status: "no_responses",
       message: "لم يتم العثور على استجابات",
-      suggestion: "تأكد أنك منشئ النموذج وأن هناك استجابات محفوظة. جرّب فتح النموذج في Forms ثم اضغط 'فتح في Excel' أولاً.",
-      files: [],
+      suggestion: "تأكد أنك منشئ النموذج وأن هناك استجابات مسجلة. إذا استمرت المشكلة، أضف صلاحية 'Microsoft Forms - user_impersonation' في Azure Portal.",
+      errors,
     });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: err.message, errors });
   }
 });
 
@@ -566,14 +590,45 @@ router.post("/graph/import-forms-by-id", async (req, res): Promise<void> => {
     return;
   }
 
+  const tenantId = process.env.AZURE_TENANT_ID || "common";
+  const userId = await getUserIdFromGraph(accessToken);
+
   try {
+    const formsToken = await acquireFormsToken(accessToken);
+
+    if (formsToken && userId) {
+      try {
+        let questions: any[] = [];
+        try {
+          const qUrl = `https://forms.office.com/formapi/api/${tenantId}/users/${userId}/forms('${formId}')/questions`;
+          const qData = await fetchFormsApi(formsToken, qUrl);
+          questions = qData.value || qData || [];
+        } catch (_e) {}
+
+        const rUrl = `https://forms.office.com/formapi/api/${tenantId}/users/${userId}/forms('${formId}')/responses`;
+        const rData = await fetchFormsApi(formsToken, rUrl);
+        const responses = rData.value || rData || [];
+
+        if (responses.length === 0) {
+          res.json({ status: "no_responses", message: "لا توجد استجابات في هذا النموذج بعد" });
+          return;
+        }
+
+        const jsonData = convertFormsResponsesToRows(questions, responses);
+        const title = formTitle || "نموذج Forms";
+        const result = await importResponsesAndSave(jsonData, title, questions.length, formsUrl || "", formId, identityId);
+        res.status(201).json(result);
+        return;
+      } catch (_e) {}
+    }
+
     let questions: any[] = [];
     try {
-      const qData = await graphFetchBeta(accessToken, `https://graph.microsoft.com/beta/me/forms/${formId}/questions`);
+      const qData = await graphFetch(accessToken, `https://graph.microsoft.com/beta/me/forms/${formId}/questions`);
       questions = qData.value || [];
     } catch (_e) {}
 
-    const rData = await graphFetchBeta(accessToken, `https://graph.microsoft.com/beta/me/forms/${formId}/responses`);
+    const rData = await graphFetch(accessToken, `https://graph.microsoft.com/beta/me/forms/${formId}/responses`);
     const responses = rData.value || [];
 
     if (responses.length === 0) {
@@ -581,129 +636,10 @@ router.post("/graph/import-forms-by-id", async (req, res): Promise<void> => {
       return;
     }
 
-    const questionMap: Record<string, string> = {};
-    questions.forEach((q: any) => {
-      questionMap[q.id] = q.displayName || q.text?.content || `سؤال ${q.order || q.id}`;
-    });
-
-    const jsonData = responses.map((r: any) => {
-      const row: Record<string, unknown> = {};
-      row["معرف الاستجابة"] = r.id;
-      row["تاريخ الإرسال"] = r.submittedDateTime || r.createdDateTime || "";
-      row["المستجيب"] = r.respondent?.displayName || r.respondent?.email || "مجهول";
-
-      const answers = r.answers || [];
-      answers.forEach((a: any) => {
-        const qName = questionMap[a.questionId] || a.questionId;
-        if (a.value) {
-          row[qName] = a.value;
-        } else if (a.choiceValues && a.choiceValues.length > 0) {
-          row[qName] = a.choiceValues.join("، ");
-        } else if (a.dateValue) {
-          row[qName] = a.dateValue;
-        } else if (a.numberValue !== undefined && a.numberValue !== null) {
-          row[qName] = a.numberValue;
-        } else {
-          row[qName] = "";
-        }
-      });
-      return row;
-    });
-
-    const columns = Object.keys(jsonData[0] || {});
-    const sampleData = jsonData.slice(0, 5);
+    const jsonData = convertFormsResponsesToRows(questions, responses);
     const title = formTitle || "نموذج Forms";
-
-    const [batch] = await db.insert(importBatchesTable).values({
-      filename: `${title} - استجابات مباشرة`,
-      status: "parsed",
-      totalRows: jsonData.length,
-      columns: columns as unknown as Record<string, unknown>,
-      sampleData: sampleData as unknown as Record<string, unknown>,
-      rawData: jsonData as unknown as Record<string, unknown>,
-    }).returning();
-
-    if (identityId) {
-      await db.insert(connectedSourcesTable).values({
-        identityId, sourceType: "forms_direct", name: title,
-        itemId: formId, webUrl: formsUrl || null, syncStatus: "imported", lastSyncAt: new Date(),
-      });
-      await db.insert(auditLogsTable).values({
-        identityId, action: "import_forms_direct", category: "data",
-        details: `استيراد مباشر: ${title} - ${jsonData.length} استجابة`, severity: "info",
-      });
-    }
-
-    res.status(201).json({
-      status: "imported",
-      method: "direct_api",
-      formTitle: title,
-      questionsCount: questions.length,
-      batch: { id: batch.id, filename: batch.filename, status: batch.status, totalRows: batch.totalRows, columns, sampleData },
-    });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-router.post("/graph/import-forms-file", async (req, res): Promise<void> => {
-  const accessToken = getAccessToken(req);
-  const identityId = getIdentityId(req);
-  if (!accessToken) {
-    res.status(401).json({ error: "Not authenticated" });
-    return;
-  }
-
-  const { fileId, fileName, formName, webUrl, formsUrl } = req.body;
-  if (!fileId) {
-    res.status(400).json({ error: "Missing fileId" });
-    return;
-  }
-
-  try {
-    const contentUrl = `https://graph.microsoft.com/v1.0/me/drive/items/${fileId}/content`;
-    const contentRes = await fetch(contentUrl, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    if (!contentRes.ok) throw new Error(`فشل تحميل الملف: ${contentRes.status}`);
-
-    const buffer = Buffer.from(await contentRes.arrayBuffer());
-    const XLSX = await import("xlsx");
-    const workbook = XLSX.read(buffer, { type: "buffer", cellDates: true });
-    const sheetName = workbook.SheetNames[0];
-    if (!sheetName) { res.status(400).json({ error: "الملف لا يحتوي على أي ورقة عمل" }); return; }
-    const sheet = workbook.Sheets[sheetName];
-    const jsonData = XLSX.utils.sheet_to_json(sheet, { defval: "" }) as Record<string, unknown>[];
-    if (jsonData.length === 0) { res.status(400).json({ error: "الملف لا يحتوي على بيانات" }); return; }
-
-    const columns = Object.keys(jsonData[0] || {});
-    const sampleData = jsonData.slice(0, 5);
-
-    const [batch] = await db.insert(importBatchesTable).values({
-      filename: fileName || "Forms Workbook",
-      status: "parsed",
-      totalRows: jsonData.length,
-      columns: columns as unknown as Record<string, unknown>,
-      sampleData: sampleData as unknown as Record<string, unknown>,
-      rawData: jsonData as unknown as Record<string, unknown>,
-    }).returning();
-
-    if (identityId) {
-      await db.insert(connectedSourcesTable).values({
-        identityId, sourceType: "forms_excel", name: formName || fileName || "Forms Workbook",
-        itemId: fileId, webUrl: webUrl || formsUrl || null, syncStatus: "imported", lastSyncAt: new Date(),
-      });
-      await db.insert(auditLogsTable).values({
-        identityId, action: "import_forms_excel", category: "data",
-        details: `استيراد Excel: ${fileName || "workbook"} - ${jsonData.length} سجل`, severity: "info",
-      });
-    }
-
-    res.status(201).json({
-      status: "imported",
-      method: "excel_file",
-      batch: { id: batch.id, filename: batch.filename, status: batch.status, totalRows: batch.totalRows, columns, sampleData },
-    });
+    const result = await importResponsesAndSave(jsonData, title, questions.length, formsUrl || "", formId, identityId);
+    res.status(201).json(result);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }

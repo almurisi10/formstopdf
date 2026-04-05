@@ -279,14 +279,13 @@ export default function DataSources() {
           return;
         }
 
-        if (data.status === "no_files") {
+        if (data.status === "no_responses" || data.status === "no_files") {
           setLinkValidation({
             type: "forms",
             valid: true,
             loading: false,
             message: "لم يتم العثور على استجابات",
-            recommendation: data.suggestion || data.message,
-            alternatives: ["onedrive", "upload"],
+            recommendation: data.suggestion || data.message || "تأكد أنك منشئ النموذج وأن هناك استجابات مسجلة",
           });
           return;
         }
