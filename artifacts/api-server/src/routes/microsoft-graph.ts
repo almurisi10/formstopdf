@@ -458,6 +458,16 @@ router.get("/graph/forms-diagnostic", async (req, res): Promise<void> => {
     diagnostics.graphBetaFormsError = e.message;
   }
 
+  try {
+    const oneDriveForms = await findFormsInOneDrive(accessToken);
+    diagnostics.oneDriveFormsWorks = true;
+    diagnostics.oneDriveFormsCount = oneDriveForms.length;
+    diagnostics.oneDriveFormsList = oneDriveForms.map((f) => f.name);
+  } catch (e: any) {
+    diagnostics.oneDriveFormsWorks = false;
+    diagnostics.oneDriveFormsError = e.message;
+  }
+
   res.json({ diagnostics });
 });
 
@@ -512,6 +522,78 @@ router.get("/graph/forms", async (req, res): Promise<void> => {
   });
 });
 
+async function readExcelFromOneDrive(accessToken: string, itemId: string): Promise<Record<string, unknown>[]> {
+  const sheetsRes = await graphFetch(accessToken, `https://graph.microsoft.com/v1.0/me/drive/items/${itemId}/workbook/worksheets`);
+  const sheets = sheetsRes.value || [];
+  if (sheets.length === 0) throw new Error("لا توجد أوراق عمل في الملف");
+
+  const sheetName = encodeURIComponent(sheets[0].name);
+  const rangeRes = await graphFetch(accessToken, `https://graph.microsoft.com/v1.0/me/drive/items/${itemId}/workbook/worksheets('${sheetName}')/usedRange`);
+
+  const rows = rangeRes.values || rangeRes.text || [];
+  if (rows.length < 2) throw new Error("الملف فارغ أو لا يحتوي على بيانات كافية");
+
+  const headers = rows[0].map((h: any) => String(h || "").trim());
+  const jsonData: Record<string, unknown>[] = [];
+
+  for (let i = 1; i < rows.length; i++) {
+    const row: Record<string, unknown> = {};
+    let hasData = false;
+    for (let j = 0; j < headers.length; j++) {
+      const val = rows[i]?.[j];
+      if (headers[j]) {
+        row[headers[j]] = val !== null && val !== undefined ? String(val) : "";
+        if (val !== null && val !== undefined && String(val).trim() !== "") hasData = true;
+      }
+    }
+    if (hasData) jsonData.push(row);
+  }
+  return jsonData;
+}
+
+async function findFormsInOneDrive(accessToken: string): Promise<{ id: string; name: string; lastModified: string; webUrl: string }[]> {
+  const forms: { id: string; name: string; lastModified: string; webUrl: string }[] = [];
+
+  const formsPathVariants = [
+    "/me/drive/root:/Apps/Microsoft Forms:/children",
+    "/me/drive/root:/التطبيقات/Microsoft Forms:/children",
+    "/me/drive/root:/Applications/Microsoft Forms:/children",
+  ];
+
+  for (const path of formsPathVariants) {
+    try {
+      const data = await graphFetch(accessToken, `https://graph.microsoft.com/v1.0${path}`);
+      const folders = (data.value || []).filter((item: any) => item.folder);
+      logger.info({ path, foldersCount: folders.length }, "Found Forms folders in OneDrive");
+
+      for (const folder of folders) {
+        try {
+          const filesData = await graphFetch(accessToken, `https://graph.microsoft.com/v1.0/me/drive/items/${folder.id}/children?$filter=name ne '.tmp'&$orderby=lastModifiedDateTime desc`);
+          const excelFiles = (filesData.value || []).filter((f: any) =>
+            f.name?.endsWith(".xlsx") || f.name?.endsWith(".xls")
+          );
+          for (const ef of excelFiles) {
+            forms.push({
+              id: ef.id,
+              name: folder.name + " - " + ef.name,
+              lastModified: ef.lastModifiedDateTime || "",
+              webUrl: ef.webUrl || "",
+            });
+          }
+        } catch (fe: any) {
+          logger.warn({ folderId: folder.id, err: fe.message }, "Failed reading Forms folder files");
+        }
+      }
+
+      if (folders.length > 0) break;
+    } catch (e: any) {
+      logger.debug({ path, err: e.message }, "Forms path not found, trying next");
+    }
+  }
+
+  return forms;
+}
+
 router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
   const accessToken = getAccessToken(req);
   const identityId = getIdentityId(req);
@@ -534,9 +616,49 @@ router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
   try {
     logger.info({ urlFormId, tenantId, userId }, "Starting Forms import");
 
+    // === Strategy 1: OneDrive Forms folder (uses Files.Read - always available) ===
+    logger.info("Strategy 1: Searching OneDrive for Forms response files");
+    try {
+      const oneDriveForms = await findFormsInOneDrive(accessToken);
+      logger.info({ formsCount: oneDriveForms.length }, "Found Forms files in OneDrive");
+
+      if (oneDriveForms.length > 0) {
+        if (oneDriveForms.length === 1) {
+          const formFile = oneDriveForms[0];
+          logger.info({ formFile: formFile.name }, "Reading single form file from OneDrive");
+          const jsonData = await readExcelFromOneDrive(accessToken, formFile.id);
+          if (jsonData.length > 0) {
+            const formTitle = formFile.name.replace(/\.(xlsx|xls)$/i, "");
+            const columns = Object.keys(jsonData[0]);
+            const result = await importResponsesAndSave(jsonData, formTitle, columns.length, formsUrl, formFile.id, identityId);
+            res.status(201).json({ ...result, method: "onedrive_forms" });
+            return;
+          }
+        } else {
+          res.json({
+            status: "select_form",
+            message: `تم العثور على ${oneDriveForms.length} نموذج في حسابك. اختر النموذج المطلوب:`,
+            forms: oneDriveForms.map((f) => ({
+              id: f.id,
+              title: f.name.replace(/\.(xlsx|xls)$/i, ""),
+              description: `آخر تعديل: ${f.lastModified ? new Date(f.lastModified).toLocaleDateString("ar-SA") : "غير معروف"}`,
+              createdDateTime: f.lastModified,
+              source: "onedrive",
+            })),
+          });
+          return;
+        }
+      }
+    } catch (e: any) {
+      logger.warn({ err: e.message }, "OneDrive Forms search failed");
+      errors.push(`OneDrive: ${e.message}`);
+    }
+
+    // === Strategy 2: OBO Token → Forms API (needs Forms permission) ===
+    logger.info("Strategy 2: Trying OBO token exchange for Forms API");
     const { token: formsToken, error: oboError } = await acquireFormsToken(accessToken);
     if (oboError) {
-      logger.warn({ oboError }, "OBO token exchange failed, will try Graph Beta");
+      logger.warn({ oboError }, "OBO token exchange failed");
       errors.push(`OBO: ${oboError}`);
     }
 
@@ -549,20 +671,15 @@ router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
         logger.info({ formsCount: allForms.length }, "Forms API returned forms");
 
         let matchedForm: any = null;
-
         if (urlFormId && allForms.length > 0) {
           matchedForm = allForms.find((f: any) => {
             if (f.id === urlFormId) return true;
-            const respondUrl = f.respondUrl || f.webUrl || f.softDeleted !== undefined ? f.id : "";
+            const respondUrl = f.respondUrl || f.webUrl || "";
             if (String(respondUrl).includes(urlFormId)) return true;
             return false;
           });
         }
-
-        if (!matchedForm && allForms.length === 1) {
-          matchedForm = allForms[0];
-        }
-
+        if (!matchedForm && allForms.length === 1) matchedForm = allForms[0];
         if (!matchedForm && allForms.length > 1) {
           res.json({
             status: "select_form",
@@ -577,7 +694,6 @@ router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
           });
           return;
         }
-
         if (matchedForm) {
           let questions: any[] = [];
           try {
@@ -585,32 +701,27 @@ router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
             const qData = await fetchFormsApi(formsToken, qUrl);
             questions = qData.value || qData || [];
           } catch (_e) {}
-
           let responses: any[] = [];
           try {
             const rUrl = `https://forms.office.com/formapi/api/${tenantId}/users/${userId}/forms('${matchedForm.id}')/responses`;
             const rData = await fetchFormsApi(formsToken, rUrl);
             responses = rData.value || rData || [];
           } catch (_e) {}
-
           if (responses.length > 0) {
             const jsonData = convertFormsResponsesToRows(questions, responses);
             const formTitle = matchedForm.title || matchedForm.displayName || "نموذج Forms";
             const result = await importResponsesAndSave(jsonData, formTitle, questions.length, formsUrl, matchedForm.id, identityId);
-            res.status(201).json(result);
+            res.status(201).json({ ...result, method: "forms_api" });
             return;
           }
         }
       } catch (e: any) {
         errors.push(`Forms API: ${e.message}`);
       }
-    } else {
-      if (!formsToken) errors.push("لم يتم الحصول على رمز Forms");
-      if (!userId) errors.push("لم يتم التعرف على المستخدم");
-      logger.warn({ hasFormsToken: !!formsToken, hasUserId: !!userId }, "Cannot use Forms API directly");
     }
 
-    logger.info("Trying Graph Beta fallback for forms");
+    // === Strategy 3: Graph Beta /me/forms ===
+    logger.info("Strategy 3: Trying Graph Beta /me/forms");
     try {
       const graphFormsData = await graphFetch(accessToken, "https://graph.microsoft.com/beta/me/forms");
       const allForms = graphFormsData.value || [];
@@ -624,7 +735,6 @@ router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
           if (respondUrl.includes(urlFormId)) return true;
           return false;
         });
-        logger.info({ matchedFormId: matchedForm?.id, urlFormId }, "Form matching result");
       }
       if (!matchedForm && allForms.length === 1) matchedForm = allForms[0];
       if (!matchedForm && allForms.length > 1) {
@@ -641,31 +751,26 @@ router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
         });
         return;
       }
-
       if (matchedForm) {
         let questions: any[] = [];
         try {
           const qData = await graphFetch(accessToken, `https://graph.microsoft.com/beta/me/forms/${matchedForm.id}/questions`);
           questions = qData.value || [];
         } catch (qe: any) {
-          logger.warn({ err: qe.message }, "Graph Beta questions fetch failed");
+          logger.warn({ err: qe.message }, "Graph Beta questions failed");
         }
-
         let responses: any[] = [];
         try {
           const rData = await graphFetch(accessToken, `https://graph.microsoft.com/beta/me/forms/${matchedForm.id}/responses`);
           responses = rData.value || [];
-          logger.info({ responsesCount: responses.length }, "Graph Beta responses fetched");
         } catch (re: any) {
-          logger.warn({ err: re.message }, "Graph Beta responses fetch failed");
           errors.push(`Graph Beta responses: ${re.message}`);
         }
-
         if (responses.length > 0) {
           const jsonData = convertFormsResponsesToRows(questions, responses);
           const formTitle = matchedForm.title || matchedForm.displayName || "نموذج Forms";
           const result = await importResponsesAndSave(jsonData, formTitle, questions.length, formsUrl, matchedForm.id, identityId);
-          res.status(201).json(result);
+          res.status(201).json({ ...result, method: "graph_beta" });
           return;
         } else {
           errors.push("تم العثور على النموذج لكن لا توجد استجابات فيه");
@@ -674,15 +779,15 @@ router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
         errors.push("لم يتم مطابقة النموذج من الرابط مع نماذجك");
       }
     } catch (e: any) {
-      logger.error({ err: e.message }, "Graph Beta forms fallback failed");
+      logger.error({ err: e.message }, "Graph Beta failed");
       errors.push(`Graph Beta: ${e.message}`);
     }
 
-    logger.warn({ errors }, "All methods failed for forms import");
+    logger.warn({ errors }, "All strategies failed for forms import");
     res.json({
       status: "no_responses",
       message: "لم يتم العثور على استجابات",
-      suggestion: "تأكد أنك منشئ النموذج وأن هناك استجابات مسجلة.",
+      suggestion: "تأكد أنك منشئ النموذج وأنك فتحت ملف الاستجابات من داخل Microsoft Forms على الأقل مرة واحدة (اضغط 'فتح في Excel' داخل Forms).",
       errors,
     });
   } catch (err: any) {
@@ -698,10 +803,29 @@ router.post("/graph/import-forms-by-id", async (req, res): Promise<void> => {
     return;
   }
 
-  const { formId, formTitle, formsUrl } = req.body;
+  const { formId, formTitle, formsUrl, source } = req.body;
   if (!formId) {
     res.status(400).json({ error: "Missing formId" });
     return;
+  }
+
+  // If source is "onedrive", the formId is a OneDrive item ID — read directly
+  if (source === "onedrive") {
+    try {
+      const jsonData = await readExcelFromOneDrive(accessToken, formId);
+      if (jsonData.length === 0) {
+        res.json({ status: "no_responses", message: "الملف فارغ" });
+        return;
+      }
+      const title = formTitle || "نموذج Forms";
+      const columns = Object.keys(jsonData[0]);
+      const result = await importResponsesAndSave(jsonData, title, columns.length, formsUrl || "", formId, identityId);
+      res.status(201).json({ ...result, method: "onedrive_forms" });
+      return;
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+      return;
+    }
   }
 
   const tenantId = process.env.AZURE_TENANT_ID || "common";

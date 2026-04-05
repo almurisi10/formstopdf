@@ -350,6 +350,7 @@ export default function DataSources() {
           formId: form.id,
           formTitle: form.title,
           formsUrl: formLink,
+          source: form.source || undefined,
         }),
       });
       const data = await res.json();
