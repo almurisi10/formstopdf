@@ -280,12 +280,14 @@ export default function DataSources() {
         }
 
         if (data.status === "no_responses" || data.status === "no_files") {
+          const errorDetails = data.errors?.length ? `\n\nتفاصيل تقنية:\n${data.errors.join("\n")}` : "";
           setLinkValidation({
             type: "forms",
             valid: true,
             loading: false,
             message: "لم يتم العثور على استجابات",
-            recommendation: data.suggestion || data.message || "تأكد أنك منشئ النموذج وأن هناك استجابات مسجلة",
+            recommendation: (data.suggestion || data.message || "تأكد أنك منشئ النموذج وأن هناك استجابات مسجلة"),
+            errorDetails: data.errors || [],
           });
           return;
         }
@@ -481,6 +483,17 @@ export default function DataSources() {
                     <span className="font-semibold">{linkValidation.message}</span>
                   </div>
                   <p className="text-sm text-muted-foreground mb-3">{linkValidation.recommendation}</p>
+
+                  {linkValidation.errorDetails?.length > 0 && (
+                    <details className="mb-3">
+                      <summary className="text-xs text-muted-foreground cursor-pointer hover:text-foreground">عرض التفاصيل التقنية</summary>
+                      <div className="mt-2 p-2 bg-muted rounded text-xs font-mono" dir="ltr">
+                        {linkValidation.errorDetails.map((err: string, i: number) => (
+                          <div key={i} className="mb-1 break-all">{err}</div>
+                        ))}
+                      </div>
+                    </details>
+                  )}
 
                   {formsList.length > 0 && (
                     <div className="space-y-2 mb-3">

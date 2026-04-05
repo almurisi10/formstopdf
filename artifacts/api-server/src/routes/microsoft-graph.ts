@@ -9,6 +9,7 @@ import {
   studentsTable,
   responsesTable,
 } from "@workspace/db";
+import { logger } from "../lib/logger";
 
 const router: IRouter = Router();
 
@@ -221,11 +222,11 @@ function extractFormIdFromUrl(url: string): string | null {
   }
 }
 
-async function acquireFormsToken(graphAccessToken: string): Promise<string | null> {
+async function acquireFormsToken(graphAccessToken: string): Promise<{ token: string | null; error: string | null }> {
   const clientId = process.env.AZURE_CLIENT_ID;
   const clientSecret = process.env.AZURE_CLIENT_SECRET;
   const tenantId = process.env.AZURE_TENANT_ID || "common";
-  if (!clientId || !clientSecret) return null;
+  if (!clientId || !clientSecret) return { token: null, error: "Missing AZURE_CLIENT_ID or AZURE_CLIENT_SECRET" };
 
   try {
     const tokenUrl = `https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`;
@@ -244,11 +245,19 @@ async function acquireFormsToken(graphAccessToken: string): Promise<string | nul
       body: body.toString(),
     });
 
-    if (!res.ok) return null;
     const data = await res.json();
-    return data.access_token || null;
-  } catch {
-    return null;
+
+    if (!res.ok) {
+      const errMsg = `OBO token error ${res.status}: ${data.error} - ${data.error_description || ""}`;
+      logger.error({ status: res.status, error: data.error, description: data.error_description }, "OBO token exchange failed");
+      return { token: null, error: errMsg };
+    }
+
+    logger.info("OBO token exchange successful for Forms API");
+    return { token: data.access_token || null, error: null };
+  } catch (e: any) {
+    logger.error({ err: e.message }, "OBO token exchange exception");
+    return { token: null, error: e.message };
   }
 }
 
@@ -373,6 +382,85 @@ async function importResponsesAndSave(
   };
 }
 
+router.get("/graph/forms-diagnostic", async (req, res): Promise<void> => {
+  const accessToken = getAccessToken(req);
+  if (!accessToken) {
+    res.status(401).json({ error: "Not authenticated" });
+    return;
+  }
+
+  const tenantId = process.env.AZURE_TENANT_ID || "common";
+  const diagnostics: Record<string, unknown> = {
+    tenantId,
+    hasAccessToken: true,
+    tokenLength: accessToken.length,
+  };
+
+  try {
+    const meRes = await fetch("https://graph.microsoft.com/v1.0/me?$select=id,displayName,userPrincipalName", {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (meRes.ok) {
+      const me = await meRes.json();
+      diagnostics.userId = me.id;
+      diagnostics.userName = me.displayName;
+      diagnostics.userEmail = me.userPrincipalName;
+      diagnostics.graphApiWorks = true;
+    } else {
+      diagnostics.graphApiWorks = false;
+      diagnostics.graphApiError = `${meRes.status}: ${await meRes.text()}`;
+    }
+  } catch (e: any) {
+    diagnostics.graphApiWorks = false;
+    diagnostics.graphApiError = e.message;
+  }
+
+  const { token: formsToken, error: oboError } = await acquireFormsToken(accessToken);
+  diagnostics.oboTokenObtained = !!formsToken;
+  diagnostics.oboError = oboError;
+
+  if (formsToken && diagnostics.userId) {
+    try {
+      const formsListUrl = `https://forms.office.com/formapi/api/${tenantId}/users/${diagnostics.userId}/forms`;
+      const fRes = await fetch(formsListUrl, {
+        headers: { Authorization: `Bearer ${formsToken}`, "Content-Type": "application/json" },
+      });
+      diagnostics.formsApiStatus = fRes.status;
+      if (fRes.ok) {
+        const fData = await fRes.json();
+        diagnostics.formsApiWorks = true;
+        diagnostics.formsCount = (fData.value || fData || []).length;
+      } else {
+        diagnostics.formsApiWorks = false;
+        diagnostics.formsApiError = await fRes.text();
+      }
+    } catch (e: any) {
+      diagnostics.formsApiWorks = false;
+      diagnostics.formsApiError = e.message;
+    }
+  }
+
+  try {
+    const graphBetaRes = await fetch("https://graph.microsoft.com/beta/me/forms", {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    diagnostics.graphBetaFormsStatus = graphBetaRes.status;
+    if (graphBetaRes.ok) {
+      const gData = await graphBetaRes.json();
+      diagnostics.graphBetaFormsWorks = true;
+      diagnostics.graphBetaFormsCount = (gData.value || []).length;
+    } else {
+      diagnostics.graphBetaFormsWorks = false;
+      diagnostics.graphBetaFormsError = await graphBetaRes.text();
+    }
+  } catch (e: any) {
+    diagnostics.graphBetaFormsWorks = false;
+    diagnostics.graphBetaFormsError = e.message;
+  }
+
+  res.json({ diagnostics });
+});
+
 router.get("/graph/forms", async (req, res): Promise<void> => {
   const accessToken = getAccessToken(req);
   if (!accessToken) {
@@ -384,7 +472,8 @@ router.get("/graph/forms", async (req, res): Promise<void> => {
   const userId = await getUserIdFromGraph(accessToken);
   const errors: string[] = [];
 
-  const formsToken = await acquireFormsToken(accessToken);
+  const { token: formsToken, error: oboError } = await acquireFormsToken(accessToken);
+  if (oboError) errors.push(`OBO: ${oboError}`);
   if (formsToken && userId) {
     try {
       const data = await fetchFormsApi(formsToken, `https://forms.office.com/formapi/api/${tenantId}/users/${userId}/forms`);
@@ -443,13 +532,21 @@ router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
   const errors: string[] = [];
 
   try {
-    const formsToken = await acquireFormsToken(accessToken);
+    logger.info({ urlFormId, tenantId, userId }, "Starting Forms import");
+
+    const { token: formsToken, error: oboError } = await acquireFormsToken(accessToken);
+    if (oboError) {
+      logger.warn({ oboError }, "OBO token exchange failed, will try Graph Beta");
+      errors.push(`OBO: ${oboError}`);
+    }
 
     if (formsToken && userId) {
       try {
         const formsListUrl = `https://forms.office.com/formapi/api/${tenantId}/users/${userId}/forms`;
+        logger.info({ formsListUrl }, "Fetching forms list via Forms API");
         const formsData = await fetchFormsApi(formsToken, formsListUrl);
         const allForms = formsData.value || formsData || [];
+        logger.info({ formsCount: allForms.length }, "Forms API returned forms");
 
         let matchedForm: any = null;
 
@@ -508,12 +605,16 @@ router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
         errors.push(`Forms API: ${e.message}`);
       }
     } else {
-      errors.push(formsToken ? "لم يتم التعرف على المستخدم" : "لم يتم الحصول على رمز Forms");
+      if (!formsToken) errors.push("لم يتم الحصول على رمز Forms");
+      if (!userId) errors.push("لم يتم التعرف على المستخدم");
+      logger.warn({ hasFormsToken: !!formsToken, hasUserId: !!userId }, "Cannot use Forms API directly");
     }
 
+    logger.info("Trying Graph Beta fallback for forms");
     try {
       const graphFormsData = await graphFetch(accessToken, "https://graph.microsoft.com/beta/me/forms");
       const allForms = graphFormsData.value || [];
+      logger.info({ formsCount: allForms.length }, "Graph Beta returned forms");
 
       let matchedForm: any = null;
       if (urlFormId && allForms.length > 0) {
@@ -523,6 +624,7 @@ router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
           if (respondUrl.includes(urlFormId)) return true;
           return false;
         });
+        logger.info({ matchedFormId: matchedForm?.id, urlFormId }, "Form matching result");
       }
       if (!matchedForm && allForms.length === 1) matchedForm = allForms[0];
       if (!matchedForm && allForms.length > 1) {
@@ -545,13 +647,19 @@ router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
         try {
           const qData = await graphFetch(accessToken, `https://graph.microsoft.com/beta/me/forms/${matchedForm.id}/questions`);
           questions = qData.value || [];
-        } catch (_e) {}
+        } catch (qe: any) {
+          logger.warn({ err: qe.message }, "Graph Beta questions fetch failed");
+        }
 
         let responses: any[] = [];
         try {
           const rData = await graphFetch(accessToken, `https://graph.microsoft.com/beta/me/forms/${matchedForm.id}/responses`);
           responses = rData.value || [];
-        } catch (_e) {}
+          logger.info({ responsesCount: responses.length }, "Graph Beta responses fetched");
+        } catch (re: any) {
+          logger.warn({ err: re.message }, "Graph Beta responses fetch failed");
+          errors.push(`Graph Beta responses: ${re.message}`);
+        }
 
         if (responses.length > 0) {
           const jsonData = convertFormsResponsesToRows(questions, responses);
@@ -559,16 +667,22 @@ router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
           const result = await importResponsesAndSave(jsonData, formTitle, questions.length, formsUrl, matchedForm.id, identityId);
           res.status(201).json(result);
           return;
+        } else {
+          errors.push("تم العثور على النموذج لكن لا توجد استجابات فيه");
         }
+      } else {
+        errors.push("لم يتم مطابقة النموذج من الرابط مع نماذجك");
       }
     } catch (e: any) {
+      logger.error({ err: e.message }, "Graph Beta forms fallback failed");
       errors.push(`Graph Beta: ${e.message}`);
     }
 
+    logger.warn({ errors }, "All methods failed for forms import");
     res.json({
       status: "no_responses",
       message: "لم يتم العثور على استجابات",
-      suggestion: "تأكد أنك منشئ النموذج وأن هناك استجابات مسجلة. إذا استمرت المشكلة، أضف صلاحية 'Microsoft Forms - user_impersonation' في Azure Portal.",
+      suggestion: "تأكد أنك منشئ النموذج وأن هناك استجابات مسجلة.",
       errors,
     });
   } catch (err: any) {
@@ -594,7 +708,7 @@ router.post("/graph/import-forms-by-id", async (req, res): Promise<void> => {
   const userId = await getUserIdFromGraph(accessToken);
 
   try {
-    const formsToken = await acquireFormsToken(accessToken);
+    const { token: formsToken } = await acquireFormsToken(accessToken);
 
     if (formsToken && userId) {
       try {
