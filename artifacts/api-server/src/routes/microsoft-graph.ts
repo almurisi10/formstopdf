@@ -240,15 +240,16 @@ function extractFormIdFromUrl(url: string): string | null {
 
 async function tryFormsApiDirectAccess(
   token: string,
-  tenantId: string,
+  tenantIds: string[],
   userId: string,
   formId: string | null,
 ): Promise<{ forms?: any[]; questions?: any[]; responses?: any[]; error?: string; method?: string }> {
 
-  const formsApiPatterns = [
-    `https://forms.office.com/formapi/api/${tenantId}/users/${userId}/light/forms`,
-    `https://forms.office.com/formapi/api/${tenantId}/users/${userId}/forms`,
-  ];
+  const formsApiPatterns: string[] = [];
+  for (const tid of tenantIds) {
+    formsApiPatterns.push(`https://forms.office.com/formapi/api/${tid}/users/${userId}/light/forms`);
+    formsApiPatterns.push(`https://forms.office.com/formapi/api/${tid}/users/${userId}/forms`);
+  }
 
   for (const baseUrl of formsApiPatterns) {
     try {
@@ -411,6 +412,49 @@ async function getUserIdFromGraph(accessToken: string): Promise<string | null> {
   }
 }
 
+async function getUserProfile(accessToken: string): Promise<{ id: string; upn: string; homeTenantId: string | null } | null> {
+  try {
+    const res = await fetch("https://graph.microsoft.com/v1.0/me?$select=id,userPrincipalName,mail", {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const upn = data.userPrincipalName || "";
+
+    let homeTenantId: string | null = null;
+    const extMatch = upn.match(/^[^_]+_([^#]+)#EXT#@/i);
+    if (extMatch) {
+      const homeDomain = extMatch[1];
+      try {
+        const wellKnownRes = await fetch(`https://login.microsoftonline.com/${homeDomain}/.well-known/openid-configuration`);
+        if (wellKnownRes.ok) {
+          const wellKnown = await wellKnownRes.json();
+          const issuerMatch = wellKnown.issuer?.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+          if (issuerMatch) {
+            homeTenantId = issuerMatch[1];
+            logger.info({ homeDomain, homeTenantId }, "Resolved guest user home tenant");
+          }
+        }
+      } catch (e: any) {
+        logger.warn({ homeDomain, err: e.message }, "Failed to resolve home tenant");
+      }
+    }
+
+    return { id: data.id, upn, homeTenantId };
+  } catch {
+    return null;
+  }
+}
+
+function getTenantsToTry(configuredTenantId: string, homeTenantId: string | null): string[] {
+  const tenants = [configuredTenantId];
+  if (homeTenantId && homeTenantId !== configuredTenantId) {
+    tenants.unshift(homeTenantId);
+  }
+  tenants.push("common");
+  return [...new Set(tenants)];
+}
+
 function convertFormsResponsesToRows(questions: any[], responses: any[]): Record<string, unknown>[] {
   const questionMap: Record<string, string> = {};
   questions.forEach((q: any) => {
@@ -512,31 +556,21 @@ router.get("/graph/forms-diagnostic", async (req, res): Promise<void> => {
     return;
   }
 
-  const tenantId = process.env.AZURE_TENANT_ID || "common";
+  const configuredTenantId = process.env.AZURE_TENANT_ID || "common";
+  const profile = await getUserProfile(accessToken);
+  const tenantsToTry = getTenantsToTry(configuredTenantId, profile?.homeTenantId || null);
+
   const diagnostics: Record<string, unknown> = {
-    tenantId,
+    configuredTenantId,
+    tenantsToTry,
     hasAccessToken: true,
     tokenLength: accessToken.length,
+    isGuestUser: !!profile?.homeTenantId,
+    homeTenantId: profile?.homeTenantId || null,
+    userId: profile?.id,
+    userEmail: profile?.upn,
+    graphApiWorks: !!profile,
   };
-
-  try {
-    const meRes = await fetch("https://graph.microsoft.com/v1.0/me?$select=id,displayName,userPrincipalName", {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    if (meRes.ok) {
-      const me = await meRes.json();
-      diagnostics.userId = me.id;
-      diagnostics.userName = me.displayName;
-      diagnostics.userEmail = me.userPrincipalName;
-      diagnostics.graphApiWorks = true;
-    } else {
-      diagnostics.graphApiWorks = false;
-      diagnostics.graphApiError = `${meRes.status}: ${await meRes.text()}`;
-    }
-  } catch (e: any) {
-    diagnostics.graphApiWorks = false;
-    diagnostics.graphApiError = e.message;
-  }
 
   const refreshTk = getRefreshToken(req);
   diagnostics.hasRefreshToken = !!refreshTk;
@@ -549,50 +583,36 @@ router.get("/graph/forms-diagnostic", async (req, res): Promise<void> => {
     { token: accessToken, label: "graphToken" },
   ];
 
+  const apiResults: Record<string, unknown> = {};
   for (const { token, label } of tokensToTest) {
-    if (!diagnostics.userId) continue;
-    const testUrls = [
-      `https://forms.office.com/formapi/api/${tenantId}/users/${diagnostics.userId}/light/forms`,
-      `https://forms.office.com/formapi/api/${tenantId}/users/${diagnostics.userId}/forms`,
-    ];
-    for (const testUrl of testUrls) {
-      try {
-        const fRes = await fetch(testUrl, {
-          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        });
-        const key = `${label}_${testUrl.includes("light") ? "light" : "standard"}`;
-        if (fRes.ok) {
-          const fData = await fRes.json();
-          (diagnostics as any)[key] = { works: true, formsCount: (fData.value || fData || []).length };
-        } else {
-          const errText = await fRes.text();
-          (diagnostics as any)[key] = { works: false, status: fRes.status, error: errText.substring(0, 200) };
+    if (!profile?.id) continue;
+    for (const tid of tenantsToTry) {
+      const testUrls = [
+        { url: `https://forms.office.com/formapi/api/${tid}/users/${profile.id}/light/forms`, tag: "light" },
+        { url: `https://forms.office.com/formapi/api/${tid}/users/${profile.id}/forms`, tag: "standard" },
+      ];
+      for (const { url, tag } of testUrls) {
+        try {
+          const fRes = await fetch(url, {
+            headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          });
+          const key = `${label}_${tid.substring(0, 8)}_${tag}`;
+          if (fRes.ok) {
+            const fData = await fRes.json();
+            apiResults[key] = { works: true, formsCount: (fData.value || fData || []).length };
+          } else {
+            const errText = await fRes.text();
+            apiResults[key] = { works: false, status: fRes.status, error: errText.substring(0, 200) };
+          }
+        } catch (e: any) {
+          const key = `${label}_${tid.substring(0, 8)}_${tag}`;
+          apiResults[key] = { works: false, error: e.message };
         }
-      } catch (e: any) {
-        const key = `${label}_${testUrl.includes("light") ? "light" : "standard"}`;
-        (diagnostics as any)[key] = { works: false, error: e.message };
       }
     }
   }
 
-  try {
-    const graphBetaRes = await fetch("https://graph.microsoft.com/beta/me/forms", {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    diagnostics.graphBetaFormsStatus = graphBetaRes.status;
-    if (graphBetaRes.ok) {
-      const gData = await graphBetaRes.json();
-      diagnostics.graphBetaFormsWorks = true;
-      diagnostics.graphBetaFormsCount = (gData.value || []).length;
-    } else {
-      diagnostics.graphBetaFormsWorks = false;
-      diagnostics.graphBetaFormsError = await graphBetaRes.text();
-    }
-  } catch (e: any) {
-    diagnostics.graphBetaFormsWorks = false;
-    diagnostics.graphBetaFormsError = e.message;
-  }
-
+  diagnostics.apiResults = apiResults;
   res.json({ diagnostics });
 });
 
@@ -664,12 +684,14 @@ router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
   }
 
   const urlFormId = extractFormIdFromUrl(formsUrl);
-  const tenantId = process.env.AZURE_TENANT_ID || "common";
-  const userId = await getUserIdFromGraph(accessToken);
+  const configuredTenantId = process.env.AZURE_TENANT_ID || "common";
+  const profile = await getUserProfile(accessToken);
+  const userId = profile?.id || await getUserIdFromGraph(accessToken);
+  const tenantsToTry = getTenantsToTry(configuredTenantId, profile?.homeTenantId || null);
   const errors: string[] = [];
 
   try {
-    logger.info({ urlFormId, tenantId, userId }, "Starting Forms import");
+    logger.info({ urlFormId, tenantsToTry, userId, isGuest: !!profile?.homeTenantId }, "Starting Forms import");
 
     const tokensToTry: { token: string; label: string }[] = [];
 
@@ -686,7 +708,7 @@ router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
       if (!userId) continue;
       logger.info({ label }, "Trying Forms API with token");
 
-      const result = await tryFormsApiDirectAccess(token, tenantId, userId, urlFormId);
+      const result = await tryFormsApiDirectAccess(token, tenantsToTry, userId, urlFormId);
 
       if (result.responses && result.responses.length > 0) {
         const jsonData = convertFormsResponsesToRows(result.questions || [], result.responses);
