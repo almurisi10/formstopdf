@@ -219,11 +219,96 @@ router.post("/graph/import-workbook", async (req, res): Promise<void> => {
 function extractFormIdFromUrl(url: string): string | null {
   try {
     const parsed = new URL(url);
-    return parsed.searchParams.get("id") || null;
+    const idParam = parsed.searchParams.get("id");
+    if (idParam) return idParam;
+
+    const pathMatch = url.match(/\/forms\/([a-zA-Z0-9_-]+)/);
+    if (pathMatch) return pathMatch[1];
+
+    const respMatch = url.match(/ResponsePage\.aspx\?id=([^&]+)/i);
+    if (respMatch) return decodeURIComponent(respMatch[1]);
+
+    const designMatch = url.match(/\/designpage#FormId=([^&]+)/i);
+    if (designMatch) return decodeURIComponent(designMatch[1]);
+
+    return null;
   } catch {
     const match = url.match(/[?&]id=([^&]+)/);
-    return match ? match[1] : null;
+    return match ? decodeURIComponent(match[1]) : null;
   }
+}
+
+async function tryFormsApiDirectAccess(
+  token: string,
+  tenantId: string,
+  userId: string,
+  formId: string | null,
+): Promise<{ forms?: any[]; questions?: any[]; responses?: any[]; error?: string; method?: string }> {
+
+  const formsApiPatterns = [
+    `https://forms.office.com/formapi/api/${tenantId}/users/${userId}/light/forms`,
+    `https://forms.office.com/formapi/api/${tenantId}/users/${userId}/forms`,
+  ];
+
+  for (const baseUrl of formsApiPatterns) {
+    try {
+      const res = await fetch(baseUrl, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+      });
+
+      if (res.ok) {
+        const data = await res.json();
+        const allForms = data.value || data || [];
+        logger.info({ baseUrl, formsCount: allForms.length }, "Forms API pattern succeeded");
+
+        if (formId && allForms.length > 0) {
+          const matched = allForms.find((f: any) =>
+            f.id === formId || String(f.respondUrl || "").includes(formId) || String(f.id || "").includes(formId)
+          );
+          if (matched) {
+            const fId = matched.id;
+            const questionsBaseUrl = baseUrl.replace(/\/forms$/, "").replace(/\/light\/forms$/, "");
+
+            let questions: any[] = [];
+            try {
+              const qRes = await fetch(`${questionsBaseUrl}/forms('${fId}')/questions`, {
+                headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+              });
+              if (qRes.ok) {
+                const qData = await qRes.json();
+                questions = qData.value || qData || [];
+              }
+            } catch (_) {}
+
+            let responses: any[] = [];
+            try {
+              const rRes = await fetch(`${questionsBaseUrl}/forms('${fId}')/responses`, {
+                headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+              });
+              if (rRes.ok) {
+                const rData = await rRes.json();
+                responses = rData.value || rData || [];
+              }
+            } catch (_) {}
+
+            return { questions, responses, method: baseUrl };
+          }
+        }
+
+        return { forms: allForms, method: baseUrl };
+      } else {
+        const errText = await res.text();
+        logger.debug({ baseUrl, status: res.status, error: errText }, "Forms API pattern failed");
+      }
+    } catch (e: any) {
+      logger.debug({ baseUrl, err: e.message }, "Forms API pattern exception");
+    }
+  }
+
+  return { error: "All Forms API patterns failed" };
 }
 
 async function acquireFormsToken(refreshToken: string | null, graphAccessToken: string): Promise<{ token: string | null; error: string | null }> {
@@ -455,28 +540,38 @@ router.get("/graph/forms-diagnostic", async (req, res): Promise<void> => {
 
   const refreshTk = getRefreshToken(req);
   diagnostics.hasRefreshToken = !!refreshTk;
-  const { token: formsToken, error: oboError } = await acquireFormsToken(refreshTk, accessToken);
+  const { token: formsToken, error: formsTokenErr } = await acquireFormsToken(refreshTk, accessToken);
   diagnostics.formsTokenObtained = !!formsToken;
-  diagnostics.formsTokenError = oboError;
+  diagnostics.formsTokenError = formsTokenErr;
 
-  if (formsToken && diagnostics.userId) {
-    try {
-      const formsListUrl = `https://forms.office.com/formapi/api/${tenantId}/users/${diagnostics.userId}/forms`;
-      const fRes = await fetch(formsListUrl, {
-        headers: { Authorization: `Bearer ${formsToken}`, "Content-Type": "application/json" },
-      });
-      diagnostics.formsApiStatus = fRes.status;
-      if (fRes.ok) {
-        const fData = await fRes.json();
-        diagnostics.formsApiWorks = true;
-        diagnostics.formsCount = (fData.value || fData || []).length;
-      } else {
-        diagnostics.formsApiWorks = false;
-        diagnostics.formsApiError = await fRes.text();
+  const tokensToTest = [
+    ...(formsToken ? [{ token: formsToken, label: "formsToken" }] : []),
+    { token: accessToken, label: "graphToken" },
+  ];
+
+  for (const { token, label } of tokensToTest) {
+    if (!diagnostics.userId) continue;
+    const testUrls = [
+      `https://forms.office.com/formapi/api/${tenantId}/users/${diagnostics.userId}/light/forms`,
+      `https://forms.office.com/formapi/api/${tenantId}/users/${diagnostics.userId}/forms`,
+    ];
+    for (const testUrl of testUrls) {
+      try {
+        const fRes = await fetch(testUrl, {
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        });
+        const key = `${label}_${testUrl.includes("light") ? "light" : "standard"}`;
+        if (fRes.ok) {
+          const fData = await fRes.json();
+          (diagnostics as any)[key] = { works: true, formsCount: (fData.value || fData || []).length };
+        } else {
+          const errText = await fRes.text();
+          (diagnostics as any)[key] = { works: false, status: fRes.status, error: errText.substring(0, 200) };
+        }
+      } catch (e: any) {
+        const key = `${label}_${testUrl.includes("light") ? "light" : "standard"}`;
+        (diagnostics as any)[key] = { works: false, error: e.message };
       }
-    } catch (e: any) {
-      diagnostics.formsApiWorks = false;
-      diagnostics.formsApiError = e.message;
     }
   }
 
@@ -576,95 +671,48 @@ router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
   try {
     logger.info({ urlFormId, tenantId, userId }, "Starting Forms import");
 
-    // === Strategy 1: Forms API (refresh token or OBO) ===
-    logger.info("Strategy 1: Acquiring Forms token and calling Forms API directly");
+    const tokensToTry: { token: string; label: string }[] = [];
+
     const { token: formsToken, error: formsTokenError } = await acquireFormsToken(refreshTk, accessToken);
-    if (formsTokenError) {
-      logger.warn({ formsTokenError }, "Forms token acquisition failed");
+    if (formsToken) {
+      tokensToTry.push({ token: formsToken, label: "Forms API token" });
+    } else if (formsTokenError) {
       errors.push(`Forms token: ${formsTokenError}`);
     }
 
-    if (formsToken && userId) {
-      try {
-        const formsListUrl = `https://forms.office.com/formapi/api/${tenantId}/users/${userId}/forms`;
-        logger.info({ formsListUrl }, "Fetching forms list via Forms API");
-        const formsData = await fetchFormsApi(formsToken, formsListUrl);
-        const allForms = formsData.value || formsData || [];
-        logger.info({ formsCount: allForms.length }, "Forms API returned forms");
+    tokensToTry.push({ token: accessToken, label: "Graph access token" });
 
-        let matchedForm: any = null;
-        if (urlFormId && allForms.length > 0) {
-          matchedForm = allForms.find((f: any) => {
-            if (f.id === urlFormId) return true;
-            const respondUrl = f.respondUrl || f.webUrl || "";
-            if (String(respondUrl).includes(urlFormId)) return true;
-            return false;
-          });
-        }
-        if (!matchedForm && allForms.length === 1) matchedForm = allForms[0];
-        if (!matchedForm && allForms.length > 1) {
-          res.json({
-            status: "select_form",
-            message: `تم العثور على ${allForms.length} نموذج في حسابك. اختر النموذج المطلوب:`,
-            forms: allForms.map((f: any) => ({
-              id: f.id,
-              title: f.title || f.displayName || "بدون عنوان",
-              description: f.description || "",
-              createdDateTime: f.createdDateTime,
-              responseCount: f.responseCount,
-            })),
-          });
-          return;
-        }
-        if (matchedForm) {
-          let questions: any[] = [];
-          try {
-            const qUrl = `https://forms.office.com/formapi/api/${tenantId}/users/${userId}/forms('${matchedForm.id}')/questions`;
-            const qData = await fetchFormsApi(formsToken, qUrl);
-            questions = qData.value || qData || [];
-          } catch (_e) {}
-          let responses: any[] = [];
-          try {
-            const rUrl = `https://forms.office.com/formapi/api/${tenantId}/users/${userId}/forms('${matchedForm.id}')/responses`;
-            const rData = await fetchFormsApi(formsToken, rUrl);
-            responses = rData.value || rData || [];
-          } catch (_e) {}
-          if (responses.length > 0) {
-            const jsonData = convertFormsResponsesToRows(questions, responses);
-            const formTitle = matchedForm.title || matchedForm.displayName || "نموذج Forms";
-            const result = await importResponsesAndSave(jsonData, formTitle, questions.length, formsUrl, matchedForm.id, identityId);
-            res.status(201).json({ ...result, method: "forms_api" });
+    for (const { token, label } of tokensToTry) {
+      if (!userId) continue;
+      logger.info({ label }, "Trying Forms API with token");
+
+      const result = await tryFormsApiDirectAccess(token, tenantId, userId, urlFormId);
+
+      if (result.responses && result.responses.length > 0) {
+        const jsonData = convertFormsResponsesToRows(result.questions || [], result.responses);
+        const formTitle = "نموذج Forms";
+        const importResult = await importResponsesAndSave(jsonData, formTitle, (result.questions || []).length, formsUrl, urlFormId || "unknown", identityId);
+        res.status(201).json({ ...importResult, method: label });
+        return;
+      }
+
+      if (result.forms && result.forms.length > 0) {
+        if (result.forms.length === 1) {
+          const singleForm = result.forms[0];
+          const directResult = await tryFormsApiDirectAccess(token, tenantId, userId, singleForm.id);
+          if (directResult.responses && directResult.responses.length > 0) {
+            const jsonData = convertFormsResponsesToRows(directResult.questions || [], directResult.responses);
+            const formTitle = singleForm.title || singleForm.displayName || "نموذج Forms";
+            const importResult = await importResponsesAndSave(jsonData, formTitle, (directResult.questions || []).length, formsUrl, singleForm.id, identityId);
+            res.status(201).json({ ...importResult, method: label });
             return;
           }
         }
-      } catch (e: any) {
-        logger.warn({ err: e.message }, "Forms API call failed");
-        errors.push(`Forms API: ${e.message}`);
-      }
-    }
 
-    // === Strategy 2: Graph Beta /me/forms ===
-    logger.info("Strategy 2: Trying Graph Beta /me/forms");
-    try {
-      const graphFormsData = await graphFetch(accessToken, "https://graph.microsoft.com/beta/me/forms");
-      const allForms = graphFormsData.value || [];
-      logger.info({ formsCount: allForms.length }, "Graph Beta returned forms");
-
-      let matchedForm: any = null;
-      if (urlFormId && allForms.length > 0) {
-        matchedForm = allForms.find((f: any) => {
-          if (f.id === urlFormId) return true;
-          const respondUrl = f.respondUrl || f.webUrl || "";
-          if (respondUrl.includes(urlFormId)) return true;
-          return false;
-        });
-      }
-      if (!matchedForm && allForms.length === 1) matchedForm = allForms[0];
-      if (!matchedForm && allForms.length > 1) {
         res.json({
           status: "select_form",
-          message: `تم العثور على ${allForms.length} نموذج. اختر النموذج المطلوب:`,
-          forms: allForms.map((f: any) => ({
+          message: `تم العثور على ${result.forms.length} نموذج في حسابك. اختر النموذج المطلوب:`,
+          forms: result.forms.map((f: any) => ({
             id: f.id,
             title: f.title || f.displayName || "بدون عنوان",
             description: f.description || "",
@@ -674,36 +722,10 @@ router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
         });
         return;
       }
-      if (matchedForm) {
-        let questions: any[] = [];
-        try {
-          const qData = await graphFetch(accessToken, `https://graph.microsoft.com/beta/me/forms/${matchedForm.id}/questions`);
-          questions = qData.value || [];
-        } catch (qe: any) {
-          logger.warn({ err: qe.message }, "Graph Beta questions failed");
-        }
-        let responses: any[] = [];
-        try {
-          const rData = await graphFetch(accessToken, `https://graph.microsoft.com/beta/me/forms/${matchedForm.id}/responses`);
-          responses = rData.value || [];
-        } catch (re: any) {
-          errors.push(`Graph Beta responses: ${re.message}`);
-        }
-        if (responses.length > 0) {
-          const jsonData = convertFormsResponsesToRows(questions, responses);
-          const formTitle = matchedForm.title || matchedForm.displayName || "نموذج Forms";
-          const result = await importResponsesAndSave(jsonData, formTitle, questions.length, formsUrl, matchedForm.id, identityId);
-          res.status(201).json({ ...result, method: "graph_beta" });
-          return;
-        } else {
-          errors.push("تم العثور على النموذج لكن لا توجد استجابات فيه");
-        }
-      } else {
-        errors.push("لم يتم مطابقة النموذج من الرابط مع نماذجك");
+
+      if (result.error) {
+        errors.push(`${label}: ${result.error}`);
       }
-    } catch (e: any) {
-      logger.error({ err: e.message }, "Graph Beta failed");
-      errors.push(`Graph Beta: ${e.message}`);
     }
 
     logger.warn({ errors }, "All strategies failed for forms import");
