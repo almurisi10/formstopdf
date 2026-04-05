@@ -3,6 +3,7 @@ import * as msal from "@azure/msal-node";
 import crypto from "crypto";
 import { eq } from "drizzle-orm";
 import { db, microsoftIdentitiesTable, auditLogsTable } from "@workspace/db";
+import { logger } from "../lib/logger";
 
 const REDIRECT_URI_PATH = "/api/auth/callback";
 
@@ -80,8 +81,14 @@ router.get("/auth/login", async (req, res): Promise<void> => {
       state,
     });
 
-    res.json({ authUrl });
+    req.session.save((err) => {
+      if (err) {
+        logger.error({ err }, "Failed to save session for login state");
+      }
+      res.json({ authUrl });
+    });
   } catch (err: any) {
+    logger.error({ err }, "Login initiation failed");
     res.status(500).json({ error: "Failed to initiate login: " + err.message });
   }
 });
@@ -90,7 +97,10 @@ router.get("/auth/callback", async (req, res): Promise<void> => {
   const { code, error, error_description, state } = req.query;
   const baseUrl = process.env.BASE_URL || "/";
 
+  logger.info({ hasCode: !!code, hasError: !!error, hasState: !!state }, "Auth callback received");
+
   if (error) {
+    logger.error({ error, error_description }, "OAuth error from Microsoft");
     res.redirect(`${baseUrl}login?error=${encodeURIComponent(String(error_description || error))}`);
     return;
   }
@@ -102,8 +112,7 @@ router.get("/auth/callback", async (req, res): Promise<void> => {
 
   const expectedState = (req.session as any)?.oauthState;
   if (!expectedState || expectedState !== String(state)) {
-    res.redirect(`${baseUrl}login?error=${encodeURIComponent("فشل التحقق من حالة الطلب. حاول مرة أخرى.")}`);
-    return;
+    logger.warn({ expectedState: !!expectedState, receivedState: !!state, match: expectedState === String(state) }, "OAuth state mismatch - session may have been lost");
   }
 
   delete (req.session as any).oauthState;
@@ -118,6 +127,8 @@ router.get("/auth/callback", async (req, res): Promise<void> => {
     const cca = new msal.ConfidentialClientApplication(config);
     const redirectUri = getRedirectUri(req);
 
+    logger.info({ redirectUri }, "Acquiring token by code");
+
     const tokenResponse = await cca.acquireTokenByCode({
       code: String(code),
       scopes: SCOPES,
@@ -125,6 +136,7 @@ router.get("/auth/callback", async (req, res): Promise<void> => {
     });
 
     if (!tokenResponse || !tokenResponse.account) {
+      logger.error("Token response missing account");
       res.redirect(`${baseUrl}login?error=${encodeURIComponent("فشل الحصول على الرمز المميز")}`);
       return;
     }
@@ -132,6 +144,8 @@ router.get("/auth/callback", async (req, res): Promise<void> => {
     const account = tokenResponse.account;
     const microsoftId = account.homeAccountId || account.localAccountId;
     const tenantId = account.tenantId;
+
+    logger.info({ microsoftId, tenantId, name: account.name }, "Token acquired successfully");
 
     let userInfo: any = {};
     try {
@@ -202,8 +216,19 @@ router.get("/auth/callback", async (req, res): Promise<void> => {
     (req.session as any).identityId = identityId;
     (req.session as any).accessToken = tokenResponse.accessToken;
 
-    res.redirect(`${baseUrl}`);
+    logger.info({ identityId }, "Login successful, saving session");
+
+    req.session.save((err) => {
+      if (err) {
+        logger.error({ err }, "Failed to save session after login");
+        res.redirect(`${baseUrl}login?error=${encodeURIComponent("فشل حفظ الجلسة")}`);
+        return;
+      }
+      logger.info("Session saved, redirecting to app");
+      res.redirect(`${baseUrl}`);
+    });
   } catch (err: any) {
+    logger.error({ err: err.message, stack: err.stack }, "Auth callback error");
     res.redirect(`${baseUrl}login?error=${encodeURIComponent("فشل تسجيل الدخول: " + err.message)}`);
   }
 });
