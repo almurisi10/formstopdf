@@ -17,6 +17,10 @@ function getAccessToken(req: any): string | null {
   return (req.session as any)?.accessToken || null;
 }
 
+function getRefreshToken(req: any): string | null {
+  return (req.session as any)?.refreshToken || null;
+}
+
 function getIdentityId(req: any): number | null {
   return (req.session as any)?.identityId || null;
 }
@@ -222,43 +226,77 @@ function extractFormIdFromUrl(url: string): string | null {
   }
 }
 
-async function acquireFormsToken(graphAccessToken: string): Promise<{ token: string | null; error: string | null }> {
+async function acquireFormsToken(refreshToken: string | null, graphAccessToken: string): Promise<{ token: string | null; error: string | null }> {
   const clientId = process.env.AZURE_CLIENT_ID;
   const clientSecret = process.env.AZURE_CLIENT_SECRET;
   const tenantId = process.env.AZURE_TENANT_ID || "common";
   if (!clientId || !clientSecret) return { token: null, error: "Missing AZURE_CLIENT_ID or AZURE_CLIENT_SECRET" };
 
-  try {
-    const tokenUrl = `https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`;
-    const body = new URLSearchParams({
-      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
-      client_id: clientId,
-      client_secret: clientSecret,
-      assertion: graphAccessToken,
-      scope: "https://forms.office.com/.default",
-      requested_token_use: "on_behalf_of",
-    });
+  const tokenUrl = `https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`;
 
-    const res = await fetch(tokenUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: body.toString(),
-    });
+  const formsScopes = [
+    "https://forms.office.com/.default",
+    "https://forms.office.com/user_impersonation",
+  ];
 
-    const data = await res.json();
+  if (refreshToken) {
+    for (const scope of formsScopes) {
+      try {
+        const body = new URLSearchParams({
+          grant_type: "refresh_token",
+          client_id: clientId,
+          client_secret: clientSecret,
+          refresh_token: refreshToken,
+          scope,
+        });
 
-    if (!res.ok) {
-      const errMsg = `OBO token error ${res.status}: ${data.error} - ${data.error_description || ""}`;
-      logger.error({ status: res.status, error: data.error, description: data.error_description }, "OBO token exchange failed");
-      return { token: null, error: errMsg };
+        const res = await fetch(tokenUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: body.toString(),
+        });
+
+        const data = await res.json();
+        if (res.ok && data.access_token) {
+          logger.info({ scope }, "Forms token acquired via refresh_token");
+          return { token: data.access_token, error: null };
+        }
+        logger.debug({ scope, error: data.error, description: data.error_description }, "Refresh token exchange failed for scope");
+      } catch (e: any) {
+        logger.debug({ scope, err: e.message }, "Refresh token exchange exception");
+      }
     }
-
-    logger.info("OBO token exchange successful for Forms API");
-    return { token: data.access_token || null, error: null };
-  } catch (e: any) {
-    logger.error({ err: e.message }, "OBO token exchange exception");
-    return { token: null, error: e.message };
   }
+
+  for (const scope of formsScopes) {
+    try {
+      const body = new URLSearchParams({
+        grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        client_id: clientId,
+        client_secret: clientSecret,
+        assertion: graphAccessToken,
+        scope,
+        requested_token_use: "on_behalf_of",
+      });
+
+      const res = await fetch(tokenUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: body.toString(),
+      });
+
+      const data = await res.json();
+      if (res.ok && data.access_token) {
+        logger.info({ scope }, "Forms token acquired via OBO");
+        return { token: data.access_token, error: null };
+      }
+      logger.debug({ scope, error: data.error, description: data.error_description }, "OBO failed for scope");
+    } catch (e: any) {
+      logger.debug({ scope, err: e.message }, "OBO exception");
+    }
+  }
+
+  return { token: null, error: "لم يتمكن النظام من الحصول على رمز Forms. تأكد من تسجيل الخروج وإعادة تسجيل الدخول." };
 }
 
 async function fetchFormsApi(token: string, url: string) {
@@ -415,9 +453,11 @@ router.get("/graph/forms-diagnostic", async (req, res): Promise<void> => {
     diagnostics.graphApiError = e.message;
   }
 
-  const { token: formsToken, error: oboError } = await acquireFormsToken(accessToken);
-  diagnostics.oboTokenObtained = !!formsToken;
-  diagnostics.oboError = oboError;
+  const refreshTk = getRefreshToken(req);
+  diagnostics.hasRefreshToken = !!refreshTk;
+  const { token: formsToken, error: oboError } = await acquireFormsToken(refreshTk, accessToken);
+  diagnostics.formsTokenObtained = !!formsToken;
+  diagnostics.formsTokenError = oboError;
 
   if (formsToken && diagnostics.userId) {
     try {
@@ -458,16 +498,6 @@ router.get("/graph/forms-diagnostic", async (req, res): Promise<void> => {
     diagnostics.graphBetaFormsError = e.message;
   }
 
-  try {
-    const oneDriveForms = await findFormsInOneDrive(accessToken);
-    diagnostics.oneDriveFormsWorks = true;
-    diagnostics.oneDriveFormsCount = oneDriveForms.length;
-    diagnostics.oneDriveFormsList = oneDriveForms.map((f) => f.name);
-  } catch (e: any) {
-    diagnostics.oneDriveFormsWorks = false;
-    diagnostics.oneDriveFormsError = e.message;
-  }
-
   res.json({ diagnostics });
 });
 
@@ -482,8 +512,9 @@ router.get("/graph/forms", async (req, res): Promise<void> => {
   const userId = await getUserIdFromGraph(accessToken);
   const errors: string[] = [];
 
-  const { token: formsToken, error: oboError } = await acquireFormsToken(accessToken);
-  if (oboError) errors.push(`OBO: ${oboError}`);
+  const refreshTk = getRefreshToken(req);
+  const { token: formsToken, error: formsTokenError } = await acquireFormsToken(refreshTk, accessToken);
+  if (formsTokenError) errors.push(`Forms token: ${formsTokenError}`);
   if (formsToken && userId) {
     try {
       const data = await fetchFormsApi(formsToken, `https://forms.office.com/formapi/api/${tenantId}/users/${userId}/forms`);
@@ -522,80 +553,9 @@ router.get("/graph/forms", async (req, res): Promise<void> => {
   });
 });
 
-async function readExcelFromOneDrive(accessToken: string, itemId: string): Promise<Record<string, unknown>[]> {
-  const sheetsRes = await graphFetch(accessToken, `https://graph.microsoft.com/v1.0/me/drive/items/${itemId}/workbook/worksheets`);
-  const sheets = sheetsRes.value || [];
-  if (sheets.length === 0) throw new Error("لا توجد أوراق عمل في الملف");
-
-  const sheetName = encodeURIComponent(sheets[0].name);
-  const rangeRes = await graphFetch(accessToken, `https://graph.microsoft.com/v1.0/me/drive/items/${itemId}/workbook/worksheets('${sheetName}')/usedRange`);
-
-  const rows = rangeRes.values || rangeRes.text || [];
-  if (rows.length < 2) throw new Error("الملف فارغ أو لا يحتوي على بيانات كافية");
-
-  const headers = rows[0].map((h: any) => String(h || "").trim());
-  const jsonData: Record<string, unknown>[] = [];
-
-  for (let i = 1; i < rows.length; i++) {
-    const row: Record<string, unknown> = {};
-    let hasData = false;
-    for (let j = 0; j < headers.length; j++) {
-      const val = rows[i]?.[j];
-      if (headers[j]) {
-        row[headers[j]] = val !== null && val !== undefined ? String(val) : "";
-        if (val !== null && val !== undefined && String(val).trim() !== "") hasData = true;
-      }
-    }
-    if (hasData) jsonData.push(row);
-  }
-  return jsonData;
-}
-
-async function findFormsInOneDrive(accessToken: string): Promise<{ id: string; name: string; lastModified: string; webUrl: string }[]> {
-  const forms: { id: string; name: string; lastModified: string; webUrl: string }[] = [];
-
-  const formsPathVariants = [
-    "/me/drive/root:/Apps/Microsoft Forms:/children",
-    "/me/drive/root:/التطبيقات/Microsoft Forms:/children",
-    "/me/drive/root:/Applications/Microsoft Forms:/children",
-  ];
-
-  for (const path of formsPathVariants) {
-    try {
-      const data = await graphFetch(accessToken, `https://graph.microsoft.com/v1.0${path}`);
-      const folders = (data.value || []).filter((item: any) => item.folder);
-      logger.info({ path, foldersCount: folders.length }, "Found Forms folders in OneDrive");
-
-      for (const folder of folders) {
-        try {
-          const filesData = await graphFetch(accessToken, `https://graph.microsoft.com/v1.0/me/drive/items/${folder.id}/children?$filter=name ne '.tmp'&$orderby=lastModifiedDateTime desc`);
-          const excelFiles = (filesData.value || []).filter((f: any) =>
-            f.name?.endsWith(".xlsx") || f.name?.endsWith(".xls")
-          );
-          for (const ef of excelFiles) {
-            forms.push({
-              id: ef.id,
-              name: folder.name + " - " + ef.name,
-              lastModified: ef.lastModifiedDateTime || "",
-              webUrl: ef.webUrl || "",
-            });
-          }
-        } catch (fe: any) {
-          logger.warn({ folderId: folder.id, err: fe.message }, "Failed reading Forms folder files");
-        }
-      }
-
-      if (folders.length > 0) break;
-    } catch (e: any) {
-      logger.debug({ path, err: e.message }, "Forms path not found, trying next");
-    }
-  }
-
-  return forms;
-}
-
 router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
   const accessToken = getAccessToken(req);
+  const refreshTk = getRefreshToken(req);
   const identityId = getIdentityId(req);
   if (!accessToken) {
     res.status(401).json({ error: "Not authenticated" });
@@ -616,50 +576,12 @@ router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
   try {
     logger.info({ urlFormId, tenantId, userId }, "Starting Forms import");
 
-    // === Strategy 1: OneDrive Forms folder (uses Files.Read - always available) ===
-    logger.info("Strategy 1: Searching OneDrive for Forms response files");
-    try {
-      const oneDriveForms = await findFormsInOneDrive(accessToken);
-      logger.info({ formsCount: oneDriveForms.length }, "Found Forms files in OneDrive");
-
-      if (oneDriveForms.length > 0) {
-        if (oneDriveForms.length === 1) {
-          const formFile = oneDriveForms[0];
-          logger.info({ formFile: formFile.name }, "Reading single form file from OneDrive");
-          const jsonData = await readExcelFromOneDrive(accessToken, formFile.id);
-          if (jsonData.length > 0) {
-            const formTitle = formFile.name.replace(/\.(xlsx|xls)$/i, "");
-            const columns = Object.keys(jsonData[0]);
-            const result = await importResponsesAndSave(jsonData, formTitle, columns.length, formsUrl, formFile.id, identityId);
-            res.status(201).json({ ...result, method: "onedrive_forms" });
-            return;
-          }
-        } else {
-          res.json({
-            status: "select_form",
-            message: `تم العثور على ${oneDriveForms.length} نموذج في حسابك. اختر النموذج المطلوب:`,
-            forms: oneDriveForms.map((f) => ({
-              id: f.id,
-              title: f.name.replace(/\.(xlsx|xls)$/i, ""),
-              description: `آخر تعديل: ${f.lastModified ? new Date(f.lastModified).toLocaleDateString("ar-SA") : "غير معروف"}`,
-              createdDateTime: f.lastModified,
-              source: "onedrive",
-            })),
-          });
-          return;
-        }
-      }
-    } catch (e: any) {
-      logger.warn({ err: e.message }, "OneDrive Forms search failed");
-      errors.push(`OneDrive: ${e.message}`);
-    }
-
-    // === Strategy 2: OBO Token → Forms API (needs Forms permission) ===
-    logger.info("Strategy 2: Trying OBO token exchange for Forms API");
-    const { token: formsToken, error: oboError } = await acquireFormsToken(accessToken);
-    if (oboError) {
-      logger.warn({ oboError }, "OBO token exchange failed");
-      errors.push(`OBO: ${oboError}`);
+    // === Strategy 1: Forms API (refresh token or OBO) ===
+    logger.info("Strategy 1: Acquiring Forms token and calling Forms API directly");
+    const { token: formsToken, error: formsTokenError } = await acquireFormsToken(refreshTk, accessToken);
+    if (formsTokenError) {
+      logger.warn({ formsTokenError }, "Forms token acquisition failed");
+      errors.push(`Forms token: ${formsTokenError}`);
     }
 
     if (formsToken && userId) {
@@ -716,12 +638,13 @@ router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
           }
         }
       } catch (e: any) {
+        logger.warn({ err: e.message }, "Forms API call failed");
         errors.push(`Forms API: ${e.message}`);
       }
     }
 
-    // === Strategy 3: Graph Beta /me/forms ===
-    logger.info("Strategy 3: Trying Graph Beta /me/forms");
+    // === Strategy 2: Graph Beta /me/forms ===
+    logger.info("Strategy 2: Trying Graph Beta /me/forms");
     try {
       const graphFormsData = await graphFetch(accessToken, "https://graph.microsoft.com/beta/me/forms");
       const allForms = graphFormsData.value || [];
@@ -787,7 +710,7 @@ router.post("/graph/import-forms-link", async (req, res): Promise<void> => {
     res.json({
       status: "no_responses",
       message: "لم يتم العثور على استجابات",
-      suggestion: "تأكد أنك منشئ النموذج وأنك فتحت ملف الاستجابات من داخل Microsoft Forms على الأقل مرة واحدة (اضغط 'فتح في Excel' داخل Forms).",
+      suggestion: "تأكد أنك منشئ النموذج وأن هناك استجابات مسجلة. سجّل خروج وأعد تسجيل الدخول ثم جرب مرة أخرى.",
       errors,
     });
   } catch (err: any) {
@@ -803,36 +726,18 @@ router.post("/graph/import-forms-by-id", async (req, res): Promise<void> => {
     return;
   }
 
-  const { formId, formTitle, formsUrl, source } = req.body;
+  const { formId, formTitle, formsUrl } = req.body;
   if (!formId) {
     res.status(400).json({ error: "Missing formId" });
     return;
   }
 
-  // If source is "onedrive", the formId is a OneDrive item ID — read directly
-  if (source === "onedrive") {
-    try {
-      const jsonData = await readExcelFromOneDrive(accessToken, formId);
-      if (jsonData.length === 0) {
-        res.json({ status: "no_responses", message: "الملف فارغ" });
-        return;
-      }
-      const title = formTitle || "نموذج Forms";
-      const columns = Object.keys(jsonData[0]);
-      const result = await importResponsesAndSave(jsonData, title, columns.length, formsUrl || "", formId, identityId);
-      res.status(201).json({ ...result, method: "onedrive_forms" });
-      return;
-    } catch (e: any) {
-      res.status(500).json({ error: e.message });
-      return;
-    }
-  }
-
+  const refreshTk = getRefreshToken(req);
   const tenantId = process.env.AZURE_TENANT_ID || "common";
   const userId = await getUserIdFromGraph(accessToken);
 
   try {
-    const { token: formsToken } = await acquireFormsToken(accessToken);
+    const { token: formsToken } = await acquireFormsToken(refreshTk, accessToken);
 
     if (formsToken && userId) {
       try {

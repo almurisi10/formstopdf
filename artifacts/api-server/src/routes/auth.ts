@@ -142,6 +142,20 @@ router.get("/auth/callback", async (req, res): Promise<void> => {
       return;
     }
 
+    let refreshToken: string | null = null;
+    try {
+      const cache = cca.getTokenCache().serialize();
+      const cacheData = JSON.parse(cache);
+      const refreshTokens = cacheData.RefreshToken || {};
+      const firstKey = Object.keys(refreshTokens)[0];
+      if (firstKey) {
+        refreshToken = refreshTokens[firstKey].secret;
+        logger.info("Refresh token extracted from MSAL cache");
+      }
+    } catch (cacheErr: any) {
+      logger.warn({ err: cacheErr.message }, "Could not extract refresh token from cache");
+    }
+
     const account = tokenResponse.account;
     const microsoftId = account.homeAccountId || account.localAccountId;
     const tenantId = account.tenantId;
@@ -216,6 +230,9 @@ router.get("/auth/callback", async (req, res): Promise<void> => {
 
     (req.session as any).identityId = identityId;
     (req.session as any).accessToken = tokenResponse.accessToken;
+    if (refreshToken) {
+      (req.session as any).refreshToken = refreshToken;
+    }
 
     logger.info({ identityId }, "Login successful, saving session");
 
