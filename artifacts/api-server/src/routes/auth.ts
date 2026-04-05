@@ -42,6 +42,7 @@ const SCOPES = [
   "openid",
   "profile",
   "email",
+  "offline_access",
   "User.Read",
   "Files.Read",
   "Files.Read.All",
